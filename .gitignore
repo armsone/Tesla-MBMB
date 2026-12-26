@@ -1,4 +1,4 @@
-# 루트의 모든 항목을 제외하고, 공개 대상 10개 파일만 허용합니다.
+# 루트의 모든 항목을 제외하고, 공개 대상 파일만 허용합니다.
 /*
 !/.gitignore
 !/README.md
@@ -10,3 +10,4 @@
 !/go.sum
 !/Info.plist
 !/YL.png
+!/AppIcon.svg

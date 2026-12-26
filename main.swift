@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Network
+import ServiceManagement
 
 // MARK: - Constants
 
@@ -18,6 +19,7 @@ private enum AppConfig {
     static let monthlySafeCap = monthlyHardLimit - monthlySafetyMargin
     static let requestTimeoutSeconds: TimeInterval = 15
     static let resourceTimeoutSeconds: TimeInterval = 30
+    static let loginItemAutoRegistrationAttemptedKey = "loginItemAutoRegistrationAttempted"
 
     static var configDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -1801,7 +1803,7 @@ private enum StatusIconRenderer {
 // MARK: - AppDelegate
 
 @MainActor
-private final class AppDelegate: NSObject, NSApplicationDelegate {
+private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let singletonLock = SingletonLock()
     private let dashboard = HoverDashboard()
     private var statusItem: NSStatusItem!
@@ -1813,12 +1815,24 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var commandInFlight = false
     private var seatCommandInFlight = false
     private var commandBlockedUntil: TimeInterval = 0
+    private var loginItemMenuItem: NSMenuItem?
 
     private lazy var contextMenu: NSMenu = {
         let menu = NSMenu()
+        let loginItem = NSMenuItem(
+            title: "로그인 시 자동 실행",
+            action: #selector(toggleLoginItem),
+            keyEquivalent: ""
+        )
+        loginItem.target = self
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.addItem(loginItem)
+        loginItemMenuItem = loginItem
+
         let quitItem = NSMenuItem(title: "종료", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+        menu.delegate = self
         return menu
     }()
 
@@ -1859,6 +1873,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         controller.start()
+        handleLoginItemRegistrationIfNeeded()
     }
 
     private func handleUserCommand(_ action: String) {
@@ -1895,6 +1910,44 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        refreshLoginItemMenuItem()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshLoginItemMenuItem()
+    }
+
+    // Register once ever on first launch; later user or system changes stay authoritative across upgrades.
+    private func handleLoginItemRegistrationIfNeeded() {
+        let service = SMAppService.mainApp
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: AppConfig.loginItemAutoRegistrationAttemptedKey) else {
+            return
+        }
+
+        switch service.status {
+        case .enabled:
+            defaults.set(true, forKey: AppConfig.loginItemAutoRegistrationAttemptedKey)
+        case .requiresApproval:
+            defaults.set(true, forKey: AppConfig.loginItemAutoRegistrationAttemptedKey)
+            presentLoginItemApprovalPrompt()
+        case .notRegistered, .notFound:
+            do {
+                try service.register()
+            } catch {
+                presentLoginItemError("로그인 시 자동 실행을 켤 수 없습니다.\n\(error.localizedDescription)")
+                return
+            }
+            defaults.set(true, forKey: AppConfig.loginItemAutoRegistrationAttemptedKey)
+            if SMAppService.mainApp.status == .requiresApproval {
+                presentLoginItemApprovalPrompt()
+            }
+        @unknown default:
+            break
+        }
+    }
+
     @objc private func handleStatusButtonAction(_ sender: NSStatusBarButton) {
         if let event = NSApp.currentEvent,
            event.type == .rightMouseUp || (event.type == .leftMouseUp && event.modifierFlags.contains(.control)) {
@@ -1903,6 +1956,62 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         dashboard.toggle()
+    }
+
+    @objc private func toggleLoginItem() {
+        let service = SMAppService.mainApp
+        switch service.status {
+        case .enabled:
+            do {
+                try service.unregister()
+            } catch {
+                presentLoginItemError("로그인 시 자동 실행을 끌 수 없습니다.\n\(error.localizedDescription)")
+                return
+            }
+        case .notRegistered, .notFound:
+            do {
+                try service.register()
+            } catch {
+                presentLoginItemError("로그인 시 자동 실행을 켤 수 없습니다.\n\(error.localizedDescription)")
+                return
+            }
+            if SMAppService.mainApp.status == .requiresApproval {
+                presentLoginItemApprovalPrompt()
+            }
+        case .requiresApproval:
+            presentLoginItemApprovalPrompt()
+            return
+        @unknown default:
+            presentLoginItemError("현재 앱 구성에서는 로그인 항목을 사용할 수 없습니다.")
+            return
+        }
+        refreshLoginItemMenuItem()
+    }
+
+    private func presentLoginItemApprovalPrompt() {
+        let alert = NSAlert()
+        alert.messageText = "로그인 시 자동 실행"
+        alert.informativeText = "시스템 설정의 로그인 항목에서 TMB를 허용하면 앱이 다시 로그인할 때 자동으로 실행됩니다."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "시스템 설정 열기")
+        alert.addButton(withTitle: "나중에")
+        if alert.runModal() == .alertFirstButtonReturn {
+            SMAppService.openSystemSettingsLoginItems()
+        }
+    }
+
+    private func presentLoginItemError(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "로그인 시 자동 실행"
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "확인")
+        alert.runModal()
+    }
+
+    private func refreshLoginItemMenuItem() {
+        guard let menuItem = loginItemMenuItem else { return }
+        menuItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
     private func chargeLimitLabel(_ target: Int?) -> String? {

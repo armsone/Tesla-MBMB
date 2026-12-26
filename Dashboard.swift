@@ -416,11 +416,17 @@ final class HoverDashboard: NSObject {
         vfx.blendingMode = .behindWindow
         vfx.state = .active
         vfx.wantsLayer = true
+        vfx.layer?.backgroundColor = NSColor.clear.cgColor
         vfx.layer?.cornerRadius = 18
         vfx.layer?.masksToBounds = true
+        vfx.maskImage = Self.roundedMaskImage(cornerRadius: 18)
 
         let canvas = DashboardCanvasView(frame: initialRect)
         canvas.autoresizingMask = [.width, .height]
+        canvas.wantsLayer = true
+        canvas.layer?.backgroundColor = NSColor.clear.cgColor
+        canvas.layer?.cornerRadius = 18
+        canvas.layer?.masksToBounds = true
         canvas.snapshot = snapshot
         canvas.commandStatusMessage = commandStatusMessage
         canvas.isCommandBusy = isCommandBusy
@@ -492,9 +498,27 @@ final class HoverDashboard: NSObject {
         let targetFrame = NSRect(x: originX, y: originY, width: finalWidth, height: finalHeight)
         if panel.frame != targetFrame {
             panel.setFrame(targetFrame, display: true)
+            panel.invalidateShadow()
         }
         canvas.frame = NSRect(origin: .zero, size: targetFrame.size)
-        visualEffectView?.layer?.cornerRadius = 18 * scale
+        let scaledRadius = 18 * scale
+        visualEffectView?.layer?.cornerRadius = scaledRadius
+        visualEffectView?.maskImage = Self.roundedMaskImage(cornerRadius: scaledRadius)
+        canvas.layer?.cornerRadius = scaledRadius
+    }
+
+    private static func roundedMaskImage(cornerRadius: CGFloat) -> NSImage {
+        let radius = max(1, cornerRadius)
+        let edge = radius * 2 + 2
+        let size = NSSize(width: edge, height: edge)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.resizingMode = .stretch
+        return image
     }
 
     // MARK: - Click-Outside Dismissal & Panel Visibility

@@ -1,6 +1,6 @@
 # TMB
 
-Tesla 차량의 배터리·차량·공조 상태를 macOS 메뉴 막대에서 확인하고, 공조·시트·핸들 열선을 제어하는 앱입니다. 앱 버전은 0.3.8 (20)입니다.
+Tesla 차량의 배터리·차량·공조 상태를 macOS 메뉴 막대에서 확인하고, 공조·시트·핸들 열선을 제어하는 앱입니다. 앱 버전은 0.3.10 (22)입니다.
 
 Tesla, Inc.와 관련이 없는 비공식 프로젝트입니다. Tesla 명칭과 로고의 권리는 해당 권리자에게 있습니다.
 
@@ -9,10 +9,12 @@ Tesla, Inc.와 관련이 없는 비공식 프로젝트입니다. Tesla 명칭과
 > - 이 프로젝트는 공개 앱용 인증 서버를 제공하지 않습니다.
 > - 앱에는 로그인 화면, 토큰 발급 기능, 가상 키 QR 표시 기능이 **없습니다**. 등록과 로그인은 함께 제공하는 `connect.py`로 앱 밖에서 합니다.
 
-## 구현된 기능 (0.3.8)
+## 구현된 기능 (0.3.10)
 
 - 메뉴 막대 아이콘: 배터리 잔량 원호, 충전 목표 눈금, 충전 중 색 변화
-- 아이콘 클릭으로 패널 열기·닫기(오른쪽 클릭 또는 Control-클릭은 종료 메뉴)
+- 앱 아이콘은 빨간 Tesla T에 초록색 80% 충전 바와 빨간색 90% 목표선을 고정 표시합니다. 메뉴 막대는 실제 차량 상태를 표시합니다.
+- 메뉴 막대 아이콘을 클릭하면 패널이 열리고 닫힙니다. 아래 모서리의 흰 여백을 제거했습니다.
+- 첫 실행 시 로그인 자동 실행을 등록합니다. 오른쪽 클릭 또는 Control-클릭 메뉴에서 자동 실행을 켜거나 끄고 앱을 종료할 수 있습니다.
 - 패널: 잠금 상태, 측정 시각, 이번 달 요청 횟수, 문·창문·프렁크·트렁크 열림, 실내외 온도, 충전 정보
 - 공조 켜기·끄기, 희망 온도(16~28°C), 핸들 열선
 - 좌석: 앞좌석은 자동·열선·통풍, 2·3열은 열선. 좌석·핸들을 켤 때 공조가 꺼져 있으면 먼저 켭니다.
@@ -23,10 +25,10 @@ Tesla, Inc.와 관련이 없는 비공식 프로젝트입니다. Tesla 명칭과
 
 | 구분 | 내용 |
 | --- | --- |
-| 확인함 | 0.3.8 (20) 설치본과 빌드 실행 파일 일치, 메뉴 막대 클릭 시 패널 실제 표시 |
+| 확인함 | 0.3.10 (22) 설치본 실행, 로그인 시 자동 실행 활성화, 패널 모서리 정상 표시 확인 (재부팅 후 확인 및 클린 빌드는 미실행) |
 | 확인함 (0.3.6에서) | 차량 정보 요청 HTTP 200과 성공 로그 |
-| 확인함 | 아래 [로컬 빌드](#로컬-빌드) 명령의 빌드와 서명 검증 (macOS 27.3 arm64, Swift 6.4.4, Go 1.27.5) |
-| 확인하지 않음 | 실차 제어(공조·좌석·핸들·겨울 준비), 로그인 재발급, 3개월 경과에 따른 로그 정리, 장시간 유휴·오프라인 뒤 재개 |
+| 확인함 | macOS 27.3 arm64에서 앱 빌드, 서명 검증 및 설치본과 빌드 결과 일치 |
+| 확인하지 않음 | 재부팅 후 로그인 자동 실행, 클린 빌드, 실차 제어(공조·좌석·핸들·겨울 준비), 로그인 재발급, 3개월 경과에 따른 로그 정리, 장시간 유휴·오프라인 뒤 재개 |
 
 자동화 테스트는 없습니다.
 
@@ -40,13 +42,14 @@ Tesla, Inc.와 관련이 없는 비공식 프로젝트입니다. Tesla 명칭과
 | `connect.py` | 파트너 등록, 로그인, 조회 확인 |
 | `Info.plist` | 버전, 번들 정보 |
 | `YL.png` | 패널의 차량 그림(AI 생성 이미지, C2PA 출처 정보 포함) |
+| `AppIcon.svg` | [Simple Icons](https://github.com/simple-icons/simple-icons/blob/develop/icons/tesla.svg) 기반 정적 빨간색 Tesla T 앱 아이콘 원본 SVG |
 
 ### 남은 미완성
 
 - 위 표의 확인하지 않은 항목 실증
 - 다른 지역 서버, 여러 차량, 다른 차종 화면 지원
 - 앱 안의 로그인·등록 화면과 가상 키 QR
-- 설치 스크립트, 로그인 시 자동 실행, 앱 아이콘, 배포용 서명·공증
+- 설치 스크립트, 배포용 서명·공증
 - helper의 `userAgent` 문자열이 `TMB/0.3.0`으로 앱 버전과 다릅니다.
 
 ### 선택하지 않은 기능
@@ -103,6 +106,19 @@ swiftc -O -target "$(uname -m)-apple-macos14.0" \
 # 3. 정보 파일과 리소스
 cp Info.plist "$APP/Contents/Info.plist"
 cp YL.png "$APP/Contents/Resources/YL.png"
+mkdir -p build/AppIcon.iconset
+sips -s format png AppIcon.svg --out build/AppIcon.png
+sips -Z 16   build/AppIcon.png --out build/AppIcon.iconset/icon_16x16.png
+sips -Z 32   build/AppIcon.png --out build/AppIcon.iconset/icon_16x16@2x.png
+sips -Z 32   build/AppIcon.png --out build/AppIcon.iconset/icon_32x32.png
+sips -Z 64   build/AppIcon.png --out build/AppIcon.iconset/icon_32x32@2x.png
+sips -Z 128  build/AppIcon.png --out build/AppIcon.iconset/icon_128x128.png
+sips -Z 256  build/AppIcon.png --out build/AppIcon.iconset/icon_128x128@2x.png
+sips -Z 256  build/AppIcon.png --out build/AppIcon.iconset/icon_256x256.png
+sips -Z 512  build/AppIcon.png --out build/AppIcon.iconset/icon_256x256@2x.png
+sips -Z 512  build/AppIcon.png --out build/AppIcon.iconset/icon_512x512.png
+sips -Z 1024 build/AppIcon.png --out build/AppIcon.iconset/icon_512x512@2x.png
+iconutil -c icns build/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
 
 # 4. 임시(ad-hoc) 로컬 서명: helper를 먼저, 앱 번들을 나중에
 codesign --force --sign - "$APP/Contents/Helpers/TMBClimate"
