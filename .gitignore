@@ -1,0 +1,12 @@
+# 루트의 모든 항목을 제외하고, 공개 대상 10개 파일만 허용합니다.
+/*
+!/.gitignore
+!/README.md
+!/connect.py
+!/main.swift
+!/Dashboard.swift
+!/Climate.go
+!/go.mod
+!/go.sum
+!/Info.plist
+!/YL.png
