@@ -294,6 +294,17 @@ final class HoverDashboard: NSObject {
         }
     }
 
+    func chargeLimitCommandFinished(success: Bool) {
+        let apply: () -> Void = { [weak self] in
+            self?.canvasView?.finishChargeLimitCommand(success: success)
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
     func update(data: Data?, measured: Date?, stale: Bool, message: String?, started: Date?, count: Int) {
         snapshot = DashboardSnapshot.parse(
             data: data,
@@ -304,6 +315,7 @@ final class HoverDashboard: NSObject {
             count: count
         )
         canvasView?.snapshot = snapshot
+        canvasView?.clearPendingChargePreviewIfSnapshotMatches()
         if let panel = panel, panel.isVisible {
             layoutPanelForCurrentButton()
         }
@@ -626,11 +638,15 @@ private final class DashboardCanvasView: NSView {
     static let logicalWidth: CGFloat = 456
     private static let milesToKm: Double = 1.609344
     private static let monthlyRequestCap: Int = 3900
+    private static let chargeLimitMin = 50
+    private static let chargeLimitMax = 100
+    private static let chargeLimitStep = 5
 
     private enum ControlTarget: Equatable {
         case winterButton
         case climatePowerButton
         case tempSlider
+        case chargeLimitBar
         case steeringWheel
         case seat(Int) // 0..5
     }
@@ -678,6 +694,10 @@ private final class DashboardCanvasView: NSView {
                 sliderDragTemp = nil
                 sliderInitialTemp = nil
                 sliderDragCancelled = false
+                isDraggingChargeLimit = false
+                chargeDragMoved = false
+                chargeDragValue = nil
+                chargeDragStartValue = nil
             }
             updateCursorAndTooltip(for: hoveredTarget)
             needsDisplay = true
@@ -696,6 +716,12 @@ private final class DashboardCanvasView: NSView {
     private var sliderDragTemp: Int?
     private var sliderInitialTemp: Int?
     private var sliderDragCancelled: Bool = false
+    private var isDraggingChargeLimit: Bool = false
+    private var chargeDragMoved: Bool = false
+    private var chargeDragValue: Int?
+    private var chargeDragStartValue: Int?
+    private var chargePendingValue: Int?
+    private var chargeRollbackValue: Int?
     private var hoverTrackingArea: NSTrackingArea?
 
     private var isInteractionDisabled: Bool {
@@ -916,6 +942,31 @@ private final class DashboardCanvasView: NSView {
         needsDisplay = true
     }
 
+    func finishChargeLimitCommand(success: Bool) {
+        if success {
+            chargePendingValue = nil
+            chargeRollbackValue = nil
+            needsDisplay = true
+            return
+        }
+        if let rollback = chargeRollbackValue {
+            chargePendingValue = rollback == snapshot.chargeLimitSOC ? nil : rollback
+        } else {
+            chargePendingValue = nil
+        }
+        chargeRollbackValue = nil
+        needsDisplay = true
+    }
+
+    func clearPendingChargePreviewIfSnapshotMatches() {
+        guard let pending = chargePendingValue,
+              let limit = snapshot.chargeLimitSOC,
+              pending == limit else { return }
+        chargePendingValue = nil
+        chargeRollbackValue = nil
+        needsDisplay = true
+    }
+
     private func reconcilePendingSeatCycleWithNewSnapshot() {
         guard let cycle = pendingSeatCycle, !cycle.inFlight else { return }
         let idx = cycle.seatIndex
@@ -1057,6 +1108,27 @@ private final class DashboardCanvasView: NSView {
         return NSRect(x: track.minX - 10, y: tempSliderRowRect().minY, width: track.width + 20, height: tempSliderRowRect().height)
     }
 
+    private func chargeSectionTopY() -> CGFloat {
+        let statusExtra: CGFloat = hasCommandStatus ? 22 : 0
+        return winterButtonRect().maxY + 10 + statusExtra + 14
+    }
+
+    private func chargeBarRect() -> NSRect {
+        let padX: CGFloat = 22
+        return NSRect(
+            x: padX,
+            y: chargeSectionTopY() + 46,
+            width: Self.logicalWidth - padX * 2,
+            height: 10
+        )
+    }
+
+    private func chargeBarHitRect() -> NSRect {
+        // Invisible padding around the existing bar; drawing geometry stays untouched.
+        let bar = chargeBarRect()
+        return NSRect(x: bar.minX - 12, y: bar.minY - 9, width: bar.width + 24, height: bar.height + 18)
+    }
+
     private func seatAutoState(for index: Int) -> Bool? {
         switch index {
         case 0: return snapshot.autoSeatClimateLeft
@@ -1083,6 +1155,15 @@ private final class DashboardCanvasView: NSView {
         return min(28, max(16, Int(raw.rounded())))
     }
 
+    private func snappedChargeLimit(at logicalPt: NSPoint) -> Int {
+        let bar = chargeBarRect()
+        let ratio = min(1.0, max(0.0, (logicalPt.x - bar.minX) / max(1.0, bar.width)))
+        let raw = ratio * 100.0
+        // Magnetic 5% increments; the fallback range applies when the vehicle reports no narrower bounds.
+        let snapped = Int((raw / Double(Self.chargeLimitStep)).rounded()) * Self.chargeLimitStep
+        return min(Self.chargeLimitMax, max(Self.chargeLimitMin, snapped))
+    }
+
     private func hitTarget(at logicalPt: NSPoint) -> ControlTarget? {
         if winterButtonRect().contains(logicalPt) {
             return .winterButton
@@ -1092,6 +1173,9 @@ private final class DashboardCanvasView: NSView {
         }
         if tempSliderHitRect().contains(logicalPt) {
             return .tempSlider
+        }
+        if snapshot.chargeLimitSOC != nil && chargeBarHitRect().contains(logicalPt) {
+            return .chargeLimitBar
         }
         let carRect = currentCarRect()
         if steeringWheelHitRect(in: carRect).contains(logicalPt) {
@@ -1117,6 +1201,8 @@ private final class DashboardCanvasView: NSView {
             return snapshot.isClimateOn == true ? "클릭하여 공조 끄기" : "클릭하여 공조 켜기"
         case .tempSlider:
             return "드래그하거나 클릭하여 희망 온도 설정 (16~28°C)"
+        case .chargeLimitBar:
+            return "드래그하여 충전 목표 변경 (5% 단위, \(Self.chargeLimitMin)~\(Self.chargeLimitMax)%)"
         case .steeringWheel:
             return "클릭하여 핸들 열선 켜기/끄기"
         case .seat(let idx):
@@ -1172,6 +1258,14 @@ private final class DashboardCanvasView: NSView {
         }
 
         switch target {
+        case .chargeLimitBar:
+            guard let current = displayedChargeLimit() else { return }
+            isDraggingChargeLimit = true
+            chargeDragMoved = false
+            chargeDragStartValue = current
+            chargeDragValue = snappedChargeLimit(at: pt)
+            pressedTarget = .chargeLimitBar
+            needsDisplay = true
         case .tempSlider:
             cancelPendingSeatCycle()
             isDraggingTempSlider = true
@@ -1188,6 +1282,15 @@ private final class DashboardCanvasView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         let pt = logicalPoint(from: event)
+        if isDraggingChargeLimit {
+            let next = snappedChargeLimit(at: pt)
+            if chargeDragValue != next {
+                chargeDragValue = next
+                chargeDragMoved = true
+                needsDisplay = true
+            }
+            return
+        }
         if isDraggingTempSlider {
             let cancelBounds = tempSliderHitRect().insetBy(dx: -24, dy: -28)
             if cancelBounds.contains(pt) {
@@ -1218,6 +1321,25 @@ private final class DashboardCanvasView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         let pt = logicalPoint(from: event)
+
+        if isDraggingChargeLimit {
+            let start = chargeDragStartValue
+            let final = chargeDragValue
+            let moved = chargeDragMoved
+            isDraggingChargeLimit = false
+            chargeDragMoved = false
+            chargeDragValue = nil
+            chargeDragStartValue = nil
+            pressedTarget = nil
+            needsDisplay = true
+
+            guard moved, let final, let start, final != start else { return }
+            guard !isCommandBusy else { return }
+            chargePendingValue = final
+            chargeRollbackValue = start
+            onCommand?("charge:\(final)")
+            return
+        }
 
         if isDraggingTempSlider {
             let cancelled = sliderDragCancelled
@@ -1262,7 +1384,7 @@ private final class DashboardCanvasView: NSView {
         case .steeringWheel:
             let isOn = (snapshot.steeringWheelHeater == true) || ((snapshot.steeringWheelHeatLevel ?? 0) > 0)
             emitCommand(isOn ? "wheel:0" : "wheel:1")
-        case .seat, .tempSlider:
+        case .seat, .tempSlider, .chargeLimitBar:
             break
         }
     }
@@ -3059,6 +3181,12 @@ private final class DashboardCanvasView: NSView {
 
     // MARK: - Section 4: Lower Charge Area
 
+    private func displayedChargeLimit() -> Int? {
+        if let value = chargeDragValue { return value }
+        if let value = chargePendingValue { return value }
+        return snapshot.chargeLimitSOC
+    }
+
     private func drawChargeSection(x: CGFloat, y: CGFloat, width: CGFloat) {
         var curY = y
 
@@ -3114,7 +3242,7 @@ private final class DashboardCanvasView: NSView {
             .foregroundColor: secondaryText
         ]
 
-        if let limit = snapshot.chargeLimitSOC {
+        if let limit = displayedChargeLimit() {
             let clamped = max(0, min(100, limit))
             let tickX = x + width * CGFloat(clamped) / 100.0
             let tickRect = NSRect(x: tickX - 1.0, y: curY - 3, width: 2.0, height: barH + 6)

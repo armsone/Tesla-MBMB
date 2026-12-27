@@ -480,6 +480,7 @@ private enum ClimateCommand {
             "auto:0:0", "auto:0:1", "auto:1:0", "auto:1:1"
         ]
         for temp in 16...28 { actions.insert("temp:\(temp)") }
+        for limit in 50...100 { actions.insert("charge:\(limit)") }
         for level in 0...3 {
             for seat in 0...5 { actions.insert("heat:\(seat):\(level)") }
             for seat in 0...1 { actions.insert("cool:\(seat):\(level)") }
@@ -503,6 +504,10 @@ private enum ClimateCommand {
 
     static func isSeatAction(_ action: String) -> Bool {
         action.hasPrefix("heat:") || action.hasPrefix("cool:") || action.hasPrefix("auto:")
+    }
+
+    static func isChargeLimitAction(_ action: String) -> Bool {
+        action.hasPrefix("charge:") && allowedActions.contains(action)
     }
 
     struct SeatTarget {
@@ -1879,12 +1884,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func handleUserCommand(_ action: String) {
         // Seat clicks are debounced by the dashboard, so they skip the time lockout only.
         let isSeat = ClimateCommand.isSeatAction(action)
+        let isChargeLimit = ClimateCommand.isChargeLimitAction(action)
         guard let controller = controller,
               !commandInFlight,
               isSeat || ProcessInfo.processInfo.systemUptime >= commandBlockedUntil else {
             // Release a dropped seat request unless another seat request is still running.
             if isSeat && !seatCommandInFlight {
                 dashboard.seatCommandFinished(success: false)
+            } else if isChargeLimit {
+                dashboard.chargeLimitCommandFinished(success: false)
             }
             return
         }
@@ -1899,6 +1907,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 self.commandBlockedUntil = ProcessInfo.processInfo.systemUptime + ClimateCommand.debounceSeconds
                 if isSeat {
                     self.dashboard.seatCommandFinished(success: success)
+                }
+                if isChargeLimit {
+                    self.dashboard.chargeLimitCommandFinished(success: success)
                 }
                 self.dashboard.commandStatus(message, busy: false)
             }

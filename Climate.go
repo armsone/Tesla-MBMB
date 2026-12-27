@@ -51,6 +51,7 @@ type outputPayload struct {
 type parsedAction struct {
 	kind    string
 	temp    int
+	limit   int
 	seatPos vehicle.SeatPosition
 	level   int
 	enabled bool
@@ -132,6 +133,18 @@ func parseAction(raw string) (parsedAction, bool) {
 			return parsedAction{}, false
 		}
 		return parsedAction{kind: "temp", temp: t}, true
+	}
+
+	if strings.HasPrefix(raw, "charge:") {
+		parts := strings.Split(raw, ":")
+		if len(parts) != 2 {
+			return parsedAction{}, false
+		}
+		limit, err := strconv.Atoi(parts[1])
+		if err != nil || limit < 50 || limit > 100 {
+			return parsedAction{}, false
+		}
+		return parsedAction{kind: "charge", limit: limit}, true
 	}
 
 	if strings.HasPrefix(raw, "heat:") {
@@ -254,6 +267,11 @@ func runAction(ctx context.Context, v *vehicle.Vehicle, act parsedAction) (bool,
 			return false, classifyError(err)
 		}
 		return true, fmt.Sprintf("목표 온도를 %d도로 설정했습니다.", act.temp)
+	case "charge":
+		if err := v.ChangeChargeLimit(ctx, int32(act.limit)); err != nil {
+			return false, classifyError(err)
+		}
+		return true, fmt.Sprintf("충전 목표를 %d%%로 설정했습니다.", act.limit)
 	case "wheel":
 		if err := v.SetSteeringWheelHeater(ctx, act.enabled); err != nil {
 			return false, classifyError(err)
