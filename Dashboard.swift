@@ -476,6 +476,7 @@ final class HoverDashboard: NSObject {
     private var snapshot = DashboardSnapshot()
     private var commandStatusMessage: String?
     private var isCommandBusy: Bool = false
+    private var commandStatusClearTimer: Timer?
 
     override init() {
         super.init()
@@ -494,6 +495,7 @@ final class HoverDashboard: NSObject {
     deinit {
         removeClickOutsideMonitors()
         breezeTimer?.invalidate()
+        commandStatusClearTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -654,6 +656,11 @@ final class HoverDashboard: NSObject {
         let apply: () -> Void = { [weak self] in
             guard let self = self else { return }
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Every new status supersedes the previous expiry, even if the text is identical.
+            self.commandStatusClearTimer?.invalidate()
+            self.commandStatusClearTimer = nil
+
             self.commandStatusMessage = trimmed.isEmpty ? nil : trimmed
             self.isCommandBusy = busy
             self.canvasView?.commandStatusMessage = self.commandStatusMessage
@@ -662,6 +669,15 @@ final class HoverDashboard: NSObject {
                 self.layoutPanelForCurrentButton()
             }
             self.canvasView?.needsDisplay = true
+
+            // A settled (busy == false) result clears itself after five seconds; busy results
+            // keep updating until the caller posts their final status.
+            guard !busy, !trimmed.isEmpty else { return }
+            let timer = Timer(timeInterval: 5.0, repeats: false) { [weak self] _ in
+                self?.commandStatus("", busy: false)
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.commandStatusClearTimer = timer
         }
         if Thread.isMainThread {
             apply()
@@ -1186,8 +1202,7 @@ private final class DashboardCanvasView: NSView {
     private var lockButtonTitle: String {
         switch pendingLockAction {
         case "lock": return "잠그는 중…"
-        case "unlock": return "해제하는 중…"
-        case "lockcheck": return "확인하는 중…"
+        case "unlock", "lockcheck": return "확인하는 중…" // unlock may be downgraded to a state check by the cooldown, so stay neutral
         default: break
         }
         guard let locked = snapshot.locked else { return "잠금 미확인" }
@@ -1204,18 +1219,24 @@ private final class DashboardCanvasView: NSView {
     }
 
     private var isLockButtonEnabled: Bool {
-        pendingLockAction == nil && !isInteractionDisabled
+        // Lock control skips the 2s timed lockout (fresh lock data is wanted at once) but not the busy state.
+        pendingLockAction == nil && !isCommandBusy
     }
 
     private func lockButtonRect() -> NSRect {
-        NSRect(x: 16, y: headerTopY() + 21, width: 104, height: 19)
+        // Width hugs icon + title (same 22pt height as the climate power button) so hit bounds equal the drawn button.
+        let textW = (lockButtonTitle as NSString).size(withAttributes: [.font: Self.lockButtonFont]).width
+        return NSRect(x: 22, y: headerTopY() + 20, width: ceil(Self.lockIconWidth + 4 + textW) + 20, height: 22)
     }
+
+    private static let lockButtonFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+    private static let lockIconWidth: CGFloat = 10
 
     private func performLockAction(_ action: String) {
         guard isLockButtonEnabled, action == nextLockAction else { return }
         cancelPendingSeatCycle()
         pendingLockAction = action
-        emitCommand(action)
+        emitCommand(action, bypassLockout: true)
     }
 
     func finishLockCommand() {
@@ -1240,19 +1261,26 @@ private final class DashboardCanvasView: NSView {
             textColor = snapshot.locked == true ? emerald : warningRed
         }
 
-        let base: NSColor = isDarkMode ? .white : .black
         let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-        base.withAlphaComponent(isPressed ? 0.16 : (isHovered ? 0.11 : 0.05)).setFill()
+        let fillAlpha: CGFloat = isPressed ? (isDarkMode ? 0.18 : 0.12) : (isHovered ? (isDarkMode ? 0.13 : 0.08) : (isDarkMode ? 0.07 : 0.045))
+        (isDarkMode ? NSColor.white : NSColor.black).withAlphaComponent(fillAlpha).setFill()
         path.fill()
-        borderColor.setStroke()
-        path.lineWidth = 1.0
+        borderColor.withAlphaComponent(isHovered ? 0.55 : 0.30).setStroke()
+        path.lineWidth = 0.8
         path.stroke()
 
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: textColor
-        ]
-        (lockButtonTitle as NSString).draw(at: NSPoint(x: rect.minX + 6, y: rect.minY + 2), withAttributes: attrs)
+        let attrs: [NSAttributedString.Key: Any] = [.font: Self.lockButtonFont, .foregroundColor: textColor]
+        let title = lockButtonTitle as NSString
+        let textSize = title.size(withAttributes: attrs)
+        let iconW = Self.lockIconWidth
+        let iconH: CGFloat = 12
+        let startX = rect.midX - (iconW + 4 + textSize.width) / 2.0
+        drawSymbol(
+            named: (snapshot.locked == false && pendingLockAction == nil) ? "lock.open.fill" : "lock.fill",
+            in: NSRect(x: startX, y: rect.midY - iconH / 2.0, width: iconW, height: iconH),
+            color: textColor
+        )
+        title.draw(at: NSPoint(x: startX + iconW + 4, y: rect.midY - textSize.height / 2.0 - 0.5), withAttributes: attrs)
     }
 
     fileprivate func lockAccessibilityTitle() -> String {
@@ -1356,8 +1384,8 @@ private final class DashboardCanvasView: NSView {
         return false
     }
 
-    private func emitCommand(_ command: String) {
-        guard !isInteractionDisabled else { return }
+    private func emitCommand(_ command: String, bypassLockout: Bool = false) {
+        guard bypassLockout ? !isCommandBusy : !isInteractionDisabled else { return }
         commandLockoutUntil = Date().addingTimeInterval(2.0)
         updateCursorAndTooltip(for: hoveredTarget)
         needsDisplay = true
@@ -2127,7 +2155,7 @@ private final class DashboardCanvasView: NSView {
                 return "클릭: 5초 후 \(preset.displayName) 실행 (\(preset.summaryText)) · 우클릭: 편집"
             }
         }
-        if isInteractionDisabled {
+        if isInteractionDisabled, !(target == .lockButton && isLockButtonEnabled) {
             return isCommandBusy ? "명령 실행 중..." : "잠시 후 다시 시도..."
         }
         switch target {
@@ -2410,7 +2438,7 @@ private final class DashboardCanvasView: NSView {
             return
         }
 
-        guard !isInteractionDisabled else { return }
+        guard pressed == .lockButton || !isInteractionDisabled else { return }
         cancelPendingSeatCycle()
 
         switch pressed {

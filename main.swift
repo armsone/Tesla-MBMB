@@ -3643,17 +3643,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         handleLoginItemRegistrationIfNeeded()
     }
 
-    private func handleLockCommand(_ action: String) {
-        guard let controller = controller,
-              !commandInFlight,
-              ProcessInfo.processInfo.systemUptime >= commandBlockedUntil else {
+    private func handleLockCommand(_ requested: String) {
+        // Lock control skips the post-command debounce so fresh lock data is read at once; only an in-flight command blocks it.
+        guard let controller = controller, !commandInFlight else {
             dashboard.lockCommandFinished()
             return
         }
+        // Unlock never fires inside the debounce: it only re-reads the state, and says so.
+        let cooling = ProcessInfo.processInfo.systemUptime < commandBlockedUntil
+        let action = (requested == "unlock" && cooling) ? "lockcheck" : requested
         cancelAllPendingPresetStarts(silent: true)
         commandInFlight = true
         seatCommandInFlight = false
-        dashboard.commandStatus(action == "lockcheck" ? "차량 잠금 상태를 확인하는 중입니다…" : "차량에 명령을 보내는 중입니다…", busy: true)
+        dashboard.commandStatus(action == "lockcheck"
+            ? (requested == "unlock" ? "방금 명령 직후라 잠금 해제는 보내지 않고 상태만 확인하는 중입니다…" : "차량 잠금 상태를 확인하는 중입니다…")
+            : "차량에 명령을 보내는 중입니다…", busy: true)
         controller.performLockCommand(action, expectedVIN: latestUIState?.vin) { [weak self] message in
             MainActor.assumeIsolated {
                 guard let self = self else { return }
