@@ -1,4 +1,210 @@
 import Cocoa
+#if canImport(Translation)
+import Translation
+#endif
+
+// MARK: - Vehicle Alert Translation
+
+@MainActor
+private final class VehicleAlertTranslator {
+    static let shared = VehicleAlertTranslator()
+
+    var onTranslationUpdated: (() -> Void)?
+    private(set) var needsLanguageDownload: Bool = false
+
+    private var cache: [String: String] = [:]
+    private var inFlight: Set<String> = []
+    private var failed: Set<String> = []
+
+    // Exact phrase-level local dictionary (covers full phrases and slash-separated segments).
+    private static let localDictionary: [String: String] = [
+        "automatic emergency braking is unavailable": "자동 긴급 제동을 사용할 수 없습니다",
+        "autosteer temporarily unavailable": "오토스티어를 일시적으로 사용할 수 없습니다",
+        "vehicle configuration update pending": "차량 구성 업데이트 대기 중",
+        "changes will apply once the touchscreen is off": "터치스크린이 꺼지면 변경 사항이 적용됩니다",
+        "take control immediately": "즉시 차량을 제어하세요",
+        "vehicle departing lane": "차량이 차선을 이탈하고 있습니다",
+        "camera blocked or blinded": "카메라가 가려졌거나 눈부심이 발생했습니다",
+        "clean camera or wait for it to regain visibility": "카메라를 청소하거나 시야가 확보될 때까지 기다리세요",
+        "self-driving features limited": "자율주행 기능이 제한됨",
+        "features may be restored on next drive": "다음 주행 시 기능이 복원될 수 있습니다",
+        "vehicle will not brake": "차량이 제동하지 않습니다",
+        "accelerator pedal is pressed": "가속 페달이 밟혀 있습니다"
+    ]
+
+    private static func normalizeKey(_ text: String) -> String {
+        let collapsed = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .lowercased()
+        if collapsed.hasSuffix(".") {
+            return String(collapsed.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return collapsed
+    }
+
+    private static func containsHangul(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0xAC00...0xD7A3).contains(v) || (0x1100...0x11FF).contains(v) || (0x3130...0x318F).contains(v) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func shouldTranslateSegment(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if containsHangul(trimmed) { return false }
+
+        let hasASCIILetter = trimmed.unicodeScalars.contains {
+            ($0.value >= 0x41 && $0.value <= 0x5A) || ($0.value >= 0x61 && $0.value <= 0x7A)
+        }
+        guard hasASCIILetter else { return false }
+
+        // Preserve alert/diagnostic codes such as DI_a175, RCM_a014, GTW_w157, UI_a006.
+        let hasWhitespace = trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+        if !hasWhitespace {
+            let hasUnderscoreOrDigit = trimmed.unicodeScalars.contains {
+                $0 == "_" || ($0.value >= 0x30 && $0.value <= 0x39)
+            }
+            if hasUnderscoreOrDigit || trimmed == trimmed.uppercased() {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func translatedSegment(_ segment: String) -> String {
+        let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return segment }
+        if let local = Self.localDictionary[Self.normalizeKey(trimmed)] {
+            return local
+        }
+        if !Self.shouldTranslateSegment(trimmed) {
+            return trimmed
+        }
+        if let cached = cache[trimmed] {
+            return cached
+        }
+        return trimmed
+    }
+
+    func displayText(for rawText: String) -> String {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return rawText }
+        if let exactLocal = Self.localDictionary[Self.normalizeKey(trimmed)] {
+            return exactLocal
+        }
+        if trimmed.contains("/") {
+            let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false).map { String($0) }
+            let translatedParts = parts.map { translatedSegment($0) }
+            return translatedParts.joined(separator: " / ")
+        }
+        return translatedSegment(trimmed)
+    }
+
+    func isTranslated(_ rawText: String) -> Bool {
+        displayText(for: rawText) != rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func hasUntranslatedEnglish(in alerts: [VehicleAlertItem]) -> Bool {
+        for alert in alerts {
+            let parts = alert.text.split(separator: "/", omittingEmptySubsequences: false).map {
+                String($0).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            for part in parts where Self.shouldTranslateSegment(part) {
+                if Self.localDictionary[Self.normalizeKey(part)] == nil && cache[part] == nil {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func requestTranslations(for alerts: [VehicleAlertItem]) {
+        var pending: [String] = []
+        var seen: Set<String> = []
+        for alert in alerts {
+            let trimmed = alert.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if Self.localDictionary[Self.normalizeKey(trimmed)] != nil {
+                continue
+            }
+            let parts = trimmed.contains("/")
+                ? trimmed.split(separator: "/", omittingEmptySubsequences: false).map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                : [trimmed]
+            for part in parts {
+                guard Self.shouldTranslateSegment(part) else { continue }
+                guard Self.localDictionary[Self.normalizeKey(part)] == nil else { continue }
+                guard cache[part] == nil, !inFlight.contains(part), !failed.contains(part), !seen.contains(part) else { continue }
+                seen.insert(part)
+                pending.append(part)
+            }
+        }
+        guard !pending.isEmpty else { return }
+
+        #if canImport(Translation)
+        if #available(macOS 26.0, *) {
+            for seg in pending {
+                inFlight.insert(seg)
+            }
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                let source = Locale.Language(identifier: "en")
+                let target = Locale.Language(identifier: "ko")
+                let availability = LanguageAvailability()
+                let status = await availability.status(from: source, to: target)
+
+                switch status {
+                case .installed:
+                    let hadDownloadNote = self.needsLanguageDownload
+                    self.needsLanguageDownload = false
+                    let session = TranslationSession(installedSource: source, target: target)
+                    var updated = hadDownloadNote
+                    for seg in pending {
+                        defer { self.inFlight.remove(seg) }
+                        do {
+                            let response = try await session.translate(seg)
+                            let translated = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !translated.isEmpty {
+                                self.cache[seg] = translated
+                                updated = true
+                            } else {
+                                self.failed.insert(seg)
+                            }
+                        } catch {
+                            self.failed.insert(seg)
+                        }
+                    }
+                    if updated {
+                        self.onTranslationUpdated?()
+                    }
+                case .supported:
+                    for seg in pending {
+                        self.inFlight.remove(seg)
+                    }
+                    if !self.needsLanguageDownload {
+                        self.needsLanguageDownload = true
+                        self.onTranslationUpdated?()
+                    }
+                case .unsupported:
+                    for seg in pending {
+                        self.inFlight.remove(seg)
+                        self.failed.insert(seg)
+                    }
+                @unknown default:
+                    for seg in pending {
+                        self.inFlight.remove(seg)
+                    }
+                }
+            }
+        }
+        #endif
+    }
+}
 
 // MARK: - Data Model
 
@@ -63,6 +269,9 @@ private struct DashboardSnapshot {
     var started: Date?
     var count: Int = 0
     var hasData: Bool = false
+    var alerts: [VehicleAlertItem] = []
+    var hasUnreadAlert: Bool = false
+    var impactStatus: String? = nil
 
     var isCharging: Bool {
         guard let state = chargingState?.lowercased() else { return false }
@@ -87,7 +296,10 @@ private struct DashboardSnapshot {
         stale: Bool,
         message: String?,
         started: Date?,
-        count: Int
+        count: Int,
+        alerts: [VehicleAlertItem] = [],
+        hasUnreadAlert: Bool = false,
+        impactStatus: String? = nil
     ) -> DashboardSnapshot {
         var snap = DashboardSnapshot()
         snap.measured = measured
@@ -95,6 +307,9 @@ private struct DashboardSnapshot {
         snap.message = message
         snap.started = started
         snap.count = count
+        snap.alerts = alerts
+        snap.hasUnreadAlert = hasUnreadAlert
+        snap.impactStatus = impactStatus
 
         guard let data = data,
               let json = try? JSONSerialization.jsonObject(with: data, options: []),
@@ -224,11 +439,33 @@ private final class DashboardPanel: NSPanel {
 
 final class HoverDashboard: NSObject {
     var onCommand: ((String) -> Void)?
+    var onPresetCommand: ((Int, PresetButtonConfig) -> Void)?
+    var onPresetsChanged: (([PresetButtonConfig]) -> Void)?
+    var onPanelOpened: (() -> Void)?
+    var onAlertListOpened: (() -> Void)?
+
+    var presets: [PresetButtonConfig] = [.defaultWinter, .emptySecond] {
+        didSet {
+            canvasView?.presets = presets
+            canvasView?.needsDisplay = true
+        }
+    }
+
+    var presetStates: [PresetButtonVisualState] = [.idle, .idle] {
+        didSet {
+            canvasView?.presetStates = presetStates
+            canvasView?.needsDisplay = true
+        }
+    }
+
+    var isPanelVisibleOnScreen: Bool { isPanelOnScreen }
+    var isAlertListExpanded: Bool { isPanelOnScreen && (canvasView?.isImpactHistoryExpanded == true) }
 
     private weak var statusButton: NSStatusBarButton?
     private var onHoverCallback: (() -> Void)?
 
     private var panel: DashboardPanel?
+    private var editorPanel: PresetEditorPanel?
     private var visualEffectView: NSVisualEffectView?
     private var canvasView: DashboardCanvasView?
 
@@ -243,6 +480,15 @@ final class HoverDashboard: NSObject {
     override init() {
         super.init()
         setupObservers()
+        Task { @MainActor [weak self] in
+            VehicleAlertTranslator.shared.onTranslationUpdated = { [weak self] in
+                guard let self = self else { return }
+                if let panel = self.panel, panel.isVisible {
+                    self.layoutPanelForCurrentButton()
+                }
+                self.canvasView?.needsDisplay = true
+            }
+        }
     }
 
     deinit {
@@ -277,10 +523,75 @@ final class HoverDashboard: NSObject {
     }
 
     func dismiss() {
+        closePresetEditor(restorePanel: false)
         canvasView?.cancelPendingSeatCycle()
+        canvasView?.collapseImpactHistory()
         removeClickOutsideMonitors()
         stopBreezeAnimation()
         panel?.orderOut(nil)
+    }
+
+    private func openPresetEditor(for index: Int) {
+        guard index >= 0, index < presets.count else { return }
+        closePresetEditor()
+        let current = presets[index]
+        let editor = PresetEditorPanel(
+            slotIndex: index,
+            initial: current,
+            onSave: { [weak self] updated in
+                guard let self = self else { return }
+                if index < self.presets.count {
+                    self.presets[index] = updated
+                    self.onPresetsChanged?(self.presets)
+                }
+                self.closePresetEditor()
+            },
+            onCancel: { [weak self] in
+                self?.closePresetEditor()
+            }
+        )
+        if let panel = panel {
+            let panelFrame = panel.frame
+            let editorSize = editor.frame.size
+            var originX = panelFrame.midX - editorSize.width / 2.0
+            var originY = panelFrame.midY - editorSize.height / 2.0
+            if let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first {
+                let vf = screen.visibleFrame
+                originX = min(max(originX, vf.minX + 12), vf.maxX - editorSize.width - 12)
+                originY = min(max(originY, vf.minY + 12), vf.maxY - editorSize.height - 12)
+            }
+            editor.setFrameOrigin(NSPoint(x: floor(originX), y: floor(originY)))
+        } else {
+            editor.center()
+        }
+        editorPanel = editor
+        panel?.orderFrontRegardless()
+        NSApp.activate(ignoringOtherApps: true)
+        editor.makeKeyAndOrderFront(nil)
+        editor.focusNameField()
+    }
+
+    private func closePresetEditor(restorePanel: Bool = true) {
+        if let editor = editorPanel {
+            editor.delegate = nil
+            editor.orderOut(nil)
+            editorPanel = nil
+        }
+        if restorePanel, let panel = panel, panel.isVisible {
+            panel.orderFrontRegardless()
+            installClickOutsideMonitors()
+        }
+    }
+
+    func lockCommandFinished() {
+        let apply: () -> Void = { [weak self] in
+            self?.canvasView?.finishLockCommand()
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
     }
 
     func seatCommandFinished(success: Bool) {
@@ -305,17 +616,33 @@ final class HoverDashboard: NSObject {
         }
     }
 
-    func update(data: Data?, measured: Date?, stale: Bool, message: String?, started: Date?, count: Int) {
+    func update(
+        data: Data?,
+        measured: Date?,
+        stale: Bool,
+        message: String?,
+        started: Date?,
+        count: Int,
+        alerts: [VehicleAlertItem] = [],
+        hasUnreadAlert: Bool = false,
+        impactStatus: String? = nil
+    ) {
         snapshot = DashboardSnapshot.parse(
             data: data,
             measured: measured,
             stale: stale,
             message: message,
             started: started,
-            count: count
+            count: count,
+            alerts: alerts,
+            hasUnreadAlert: hasUnreadAlert,
+            impactStatus: impactStatus
         )
         canvasView?.snapshot = snapshot
         canvasView?.clearPendingChargePreviewIfSnapshotMatches()
+        Task { @MainActor in
+            VehicleAlertTranslator.shared.requestTranslations(for: alerts)
+        }
         if let panel = panel, panel.isVisible {
             layoutPanelForCurrentButton()
         }
@@ -386,6 +713,9 @@ final class HoverDashboard: NSObject {
     }
 
     @objc private func handleMenuDidBeginTracking(_ note: Notification) {
+        if editorPanel != nil {
+            return
+        }
         dismiss()
     }
 
@@ -440,15 +770,26 @@ final class HoverDashboard: NSObject {
         canvas.layer?.cornerRadius = 18
         canvas.layer?.masksToBounds = true
         canvas.snapshot = snapshot
+        canvas.presets = presets
+        canvas.presetStates = presetStates
         canvas.commandStatusMessage = commandStatusMessage
         canvas.isCommandBusy = isCommandBusy
         canvas.onCommand = { [weak self] command in
             guard let self = self, !self.isCommandBusy else { return }
             self.onCommand?(command)
         }
+        canvas.onPresetCommand = { [weak self] index, preset in
+            self?.onPresetCommand?(index, preset)
+        }
+        canvas.onEditPreset = { [weak self] index in
+            self?.openPresetEditor(for: index)
+        }
         canvas.onLayoutNeeded = { [weak self] in
             guard let self = self, let panel = self.panel, panel.isVisible else { return }
             self.layoutPanelForCurrentButton()
+        }
+        canvas.onAlertListOpened = { [weak self] in
+            self?.onAlertListOpened?()
         }
         vfx.addSubview(canvas)
 
@@ -565,6 +906,9 @@ final class HoverDashboard: NSObject {
     }
 
     private func handleOutsideMouseDown(event: NSEvent) {
+        if editorPanel != nil {
+            return
+        }
         guard let panel = panel, panel.isVisible else {
             removeClickOutsideMonitors()
             return
@@ -597,6 +941,11 @@ final class HoverDashboard: NSObject {
         panel?.orderFrontRegardless()
         installClickOutsideMonitors()
         syncBreezeAnimation()
+        onPanelOpened?()
+        let currentAlerts = snapshot.alerts
+        Task { @MainActor in
+            VehicleAlertTranslator.shared.requestTranslations(for: currentAlerts)
+        }
         if triggerRefresh && !wasVisible {
             onHoverCallback?()
         }
@@ -641,14 +990,31 @@ private final class DashboardCanvasView: NSView {
     private static let chargeLimitMin = 50
     private static let chargeLimitMax = 100
     private static let chargeLimitStep = 5
+    private static let alertStripFontSize: CGFloat = 10
+    private static let alertStripTopY: CGFloat = 10
+    private static let alertStripHeight: CGFloat = 18
+    private static let headerTopYValue: CGFloat = 36
+    private static let alertFontSize: CGFloat = 16
+    private static let alertHeaderLineHeight: CGFloat = 22
+    private static let alertItemSpacing: CGFloat = 10
+    private static let alertListTopGap: CGFloat = 10
+    private static let alertOverlayBottomPadding: CGFloat = 16
+    private static let alertPaginationRowHeight: CGFloat = 26
+    private static let translationDownloadNoteText = "새 영어 자동 번역: 시스템 설정 > 일반 > 언어 및 지역 > 번역 언어에서 영어·한국어 다운로드"
 
     private enum ControlTarget: Equatable {
-        case winterButton
+        case presetButton(Int) // 0..1
         case climatePowerButton
         case tempSlider
         case chargeLimitBar
         case steeringWheel
         case seat(Int) // 0..5
+        case impactToggle
+        case impactPrevPage
+        case impactNextPage
+        case impactAlert(Int)
+        case impactTranslationSettings
+        case lockButton
     }
 
     private enum SeatCyclePhase: Equatable {
@@ -673,7 +1039,16 @@ private final class DashboardCanvasView: NSView {
 
     var snapshot = DashboardSnapshot() {
         didSet {
+            if isImpactHistoryExpanded {
+                for alert in snapshot.alerts where alert.isUnreadAlert {
+                    highlightedUnreadAlertIDs.insert(alert.id)
+                }
+            }
+            clampImpactHistoryPage()
             reconcilePendingSeatCycleWithNewSnapshot()
+            if hoveredTarget == .lockButton {
+                toolTip = tooltip(for: hoveredTarget)
+            }
             needsDisplay = true
         }
     }
@@ -703,8 +1078,20 @@ private final class DashboardCanvasView: NSView {
             needsDisplay = true
         }
     }
+    var presets: [PresetButtonConfig] = [.defaultWinter, .emptySecond] {
+        didSet { needsDisplay = true }
+    }
+    var presetStates: [PresetButtonVisualState] = [.idle, .idle] {
+        didSet {
+            updateCursorAndTooltip(for: hoveredTarget)
+            needsDisplay = true
+        }
+    }
     var onCommand: ((String) -> Void)?
+    var onPresetCommand: ((Int, PresetButtonConfig) -> Void)?
+    var onEditPreset: ((Int) -> Void)?
     var onLayoutNeeded: (() -> Void)?
+    var onAlertListOpened: (() -> Void)?
 
     private var hoveredTarget: ControlTarget?
     private var pressedTarget: ControlTarget?
@@ -721,8 +1108,247 @@ private final class DashboardCanvasView: NSView {
     private var chargeDragValue: Int?
     private var chargeDragStartValue: Int?
     private var chargePendingValue: Int?
+    // "lock", "unlock" or "lockcheck" while that request is outstanding.
+    private var pendingLockAction: String?
+    // Action offered when the lock button was pressed; a change before release drops the click.
+    private var pressedLockAction: String?
+    private lazy var lockAccessibilityElement = LockAccessibilityElement(canvas: self)
     private var chargeRollbackValue: Int?
     private var hoverTrackingArea: NSTrackingArea?
+    private(set) var isImpactHistoryExpanded: Bool = false
+    private var impactHistoryPage: Int = 0
+    private var highlightedUnreadAlertIDs: Set<String> = []
+    private lazy var impactToggleAccessibilityElement = ImpactToggleAccessibilityElement(canvas: self)
+    private lazy var presetAccessibilityElements: [PresetAccessibilityElement] = [
+        PresetAccessibilityElement(canvas: self, index: 0),
+        PresetAccessibilityElement(canvas: self, index: 1)
+    ]
+
+    override func isAccessibilityElement() -> Bool {
+        false
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        if isImpactHistoryExpanded {
+            return [impactToggleAccessibilityElement]
+        }
+        return [impactToggleAccessibilityElement, lockAccessibilityElement] + presetAccessibilityElements
+    }
+
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        if impactToggleAccessibilityElement.accessibilityFrame().contains(point) {
+            return impactToggleAccessibilityElement
+        }
+        if isImpactHistoryExpanded {
+            return nil
+        }
+        if lockAccessibilityElement.accessibilityFrame().contains(point) {
+            return lockAccessibilityElement
+        }
+        for element in presetAccessibilityElements {
+            if element.accessibilityFrame().contains(point) {
+                return element
+            }
+        }
+        return super.accessibilityHitTest(point)
+    }
+
+    fileprivate func impactToggleAccessibilityTitle() -> String {
+        isImpactHistoryExpanded ? "차량 알림 접기" : "차량 알림 펼치기"
+    }
+
+    fileprivate func impactToggleAccessibilityFrame() -> NSRect {
+        guard let window = window else { return .zero }
+        let logicalRect = impactToggleRect()
+        let scale = max(renderScale, 0.001)
+        let viewRect = NSRect(
+            x: logicalRect.origin.x * scale,
+            y: logicalRect.origin.y * scale,
+            width: logicalRect.size.width * scale,
+            height: logicalRect.size.height * scale
+        )
+        let windowRect = convert(viewRect, to: nil)
+        return window.convertToScreen(windowRect)
+    }
+
+    fileprivate func toggleImpactHistoryFromAccessibility() {
+        toggleImpactHistory()
+    }
+
+    // MARK: - Lock Button
+
+    // Only a confirmed, non-stale value may produce a command; otherwise the click re-reads the state.
+    private var nextLockAction: String {
+        guard !snapshot.stale, let locked = snapshot.locked else { return "lockcheck" }
+        return locked ? "unlock" : "lock"
+    }
+
+    private var lockButtonTitle: String {
+        switch pendingLockAction {
+        case "lock": return "잠그는 중…"
+        case "unlock": return "해제하는 중…"
+        case "lockcheck": return "확인하는 중…"
+        default: break
+        }
+        guard let locked = snapshot.locked else { return "잠금 미확인" }
+        if snapshot.stale { return locked ? "잠김 · 재확인" : "해제 · 재확인" }
+        return locked ? "차량 잠김" : "잠금 해제"
+    }
+
+    private var lockNextActionText: String {
+        switch nextLockAction {
+        case "lock": return "클릭하여 차량 잠그기"
+        case "unlock": return "클릭하여 차량 잠금 해제"
+        default: return "클릭하여 차량 잠금 상태 다시 확인 (잠금·해제 명령은 보내지 않음)"
+        }
+    }
+
+    private var isLockButtonEnabled: Bool {
+        pendingLockAction == nil && !isInteractionDisabled
+    }
+
+    private func lockButtonRect() -> NSRect {
+        NSRect(x: 16, y: headerTopY() + 21, width: 104, height: 19)
+    }
+
+    private func performLockAction(_ action: String) {
+        guard isLockButtonEnabled, action == nextLockAction else { return }
+        cancelPendingSeatCycle()
+        pendingLockAction = action
+        emitCommand(action)
+    }
+
+    func finishLockCommand() {
+        pendingLockAction = nil
+        if hoveredTarget == .lockButton {
+            updateCursorAndTooltip(for: hoveredTarget)
+        }
+        NSAccessibility.post(element: lockAccessibilityElement, notification: .titleChanged)
+        needsDisplay = true
+    }
+
+    private func drawLockButton() {
+        let rect = lockButtonRect()
+        let enabled = isLockButtonEnabled
+        let isHovered = hoveredTarget == .lockButton && enabled
+        let isPressed = pressedTarget == .lockButton && enabled
+
+        let textColor: NSColor
+        if pendingLockAction != nil || snapshot.stale || snapshot.locked == nil {
+            textColor = tertiaryText
+        } else {
+            textColor = snapshot.locked == true ? emerald : warningRed
+        }
+
+        let base: NSColor = isDarkMode ? .white : .black
+        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+        base.withAlphaComponent(isPressed ? 0.16 : (isHovered ? 0.11 : 0.05)).setFill()
+        path.fill()
+        borderColor.setStroke()
+        path.lineWidth = 1.0
+        path.stroke()
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: textColor
+        ]
+        (lockButtonTitle as NSString).draw(at: NSPoint(x: rect.minX + 6, y: rect.minY + 2), withAttributes: attrs)
+    }
+
+    fileprivate func lockAccessibilityTitle() -> String {
+        pendingLockAction != nil ? lockButtonTitle : "\(lockButtonTitle), \(lockNextActionText)"
+    }
+
+    fileprivate func lockAccessibilityEnabled() -> Bool {
+        isLockButtonEnabled
+    }
+
+    fileprivate func lockAccessibilityFrame() -> NSRect {
+        guard let window = window else { return .zero }
+        let logicalRect = lockButtonRect()
+        let scale = max(renderScale, 0.001)
+        let viewRect = NSRect(
+            x: logicalRect.origin.x * scale,
+            y: logicalRect.origin.y * scale,
+            width: logicalRect.size.width * scale,
+            height: logicalRect.size.height * scale
+        )
+        return window.convertToScreen(convert(viewRect, to: nil))
+    }
+
+    fileprivate func performLockFromAccessibility() -> Bool {
+        guard isLockButtonEnabled else { return false }
+        performLockAction(nextLockAction)
+        return true
+    }
+
+    fileprivate func presetAccessibilityTitle(for index: Int) -> String {
+        guard index >= 0, index < presets.count else { return "버튼 \(index + 1)" }
+        return presets[index].displayName
+    }
+
+    fileprivate func presetAccessibilityFrame(for index: Int) -> NSRect {
+        guard let window = window else { return .zero }
+        let logicalRect = presetButtonRect(index: index)
+        let scale = max(renderScale, 0.001)
+        let viewRect = NSRect(
+            x: logicalRect.origin.x * scale,
+            y: logicalRect.origin.y * scale,
+            width: logicalRect.size.width * scale,
+            height: logicalRect.size.height * scale
+        )
+        let windowRect = convert(viewRect, to: nil)
+        return window.convertToScreen(windowRect)
+    }
+
+    fileprivate func openPresetEditorFromAccessibility(index: Int) {
+        pressedTarget = nil
+        onEditPreset?(index)
+    }
+
+    private var impactTotalPages: Int {
+        max(1, impactPageRanges().count)
+    }
+
+    private func clampImpactHistoryPage() {
+        impactHistoryPage = min(max(0, impactHistoryPage), impactTotalPages - 1)
+    }
+
+    private func toggleImpactHistory() {
+        isImpactHistoryExpanded.toggle()
+        if isImpactHistoryExpanded {
+            highlightedUnreadAlertIDs = Set(snapshot.alerts.filter(\.isUnreadAlert).map(\.id))
+            cancelPendingSeatCycle()
+            isDraggingTempSlider = false
+            sliderDragTemp = nil
+            sliderInitialTemp = nil
+            sliderDragCancelled = false
+            isDraggingChargeLimit = false
+            chargeDragMoved = false
+            chargeDragValue = nil
+            chargeDragStartValue = nil
+            hoveredTarget = nil
+            pressedTarget = nil
+            updateCursorAndTooltip(for: nil)
+            onAlertListOpened?()
+        } else {
+            highlightedUnreadAlertIDs.removeAll()
+            impactHistoryPage = 0
+        }
+        clampImpactHistoryPage()
+        NSAccessibility.post(element: self, notification: .layoutChanged)
+        needsDisplay = true
+    }
+
+    func collapseImpactHistory() {
+        highlightedUnreadAlertIDs.removeAll()
+        if isImpactHistoryExpanded || impactHistoryPage != 0 {
+            isImpactHistoryExpanded = false
+            impactHistoryPage = 0
+            NSAccessibility.post(element: self, notification: .layoutChanged)
+            needsDisplay = true
+        }
+    }
 
     private var isInteractionDisabled: Bool {
         if isCommandBusy { return true }
@@ -741,6 +1367,40 @@ private final class DashboardCanvasView: NSView {
             self.needsDisplay = true
         }
         onCommand?(command)
+    }
+
+    private func presetVisualState(for index: Int) -> PresetButtonVisualState {
+        index < presetStates.count ? presetStates[index] : .idle
+    }
+
+    private func isPresetClickable(index: Int) -> Bool {
+        guard index >= 0, index < presets.count else { return false }
+        if !presets[index].isConfigured { return true }
+        switch presetVisualState(for: index) {
+        case .pendingStart, .starting, .cancelPending:
+            return true
+        case .active, .failed(cancellable: true):
+            return !isCommandBusy
+        case .cancelQueued, .cancelling:
+            return false
+        case .idle, .cancelled, .failed(cancellable: false):
+            return !isInteractionDisabled
+        }
+    }
+
+    private func emitPresetCommand(index: Int, preset: PresetButtonConfig) {
+        let state = presetVisualState(for: index)
+        switch state {
+        case .idle, .cancelled, .failed(cancellable: false):
+            guard !isInteractionDisabled else { return }
+        case .active, .failed(cancellable: true):
+            guard !isCommandBusy else { return }
+        case .pendingStart, .starting, .cancelPending:
+            break
+        case .cancelQueued, .cancelling:
+            return
+        }
+        onPresetCommand?(index, preset)
     }
 
     private func isPhysicallySamePhase(_ a: SeatCyclePhase, _ b: SeatCyclePhase) -> Bool {
@@ -1020,12 +1680,16 @@ private final class DashboardCanvasView: NSView {
         return NSPoint(x: viewPt.x / scale, y: viewPt.y / scale)
     }
 
+    private func headerTopY() -> CGFloat {
+        return Self.headerTopYValue
+    }
+
     private func headerHeight() -> CGFloat {
         return 42 + (hasStatusBanner ? 22 : 0)
     }
 
     private func heroTopY() -> CGFloat {
-        return 20 + headerHeight() + 10
+        return headerTopY() + headerHeight() + 10
     }
 
     private func currentCarRect() -> NSRect {
@@ -1110,7 +1774,7 @@ private final class DashboardCanvasView: NSView {
 
     private func chargeSectionTopY() -> CGFloat {
         let statusExtra: CGFloat = hasCommandStatus ? 22 : 0
-        return winterButtonRect().maxY + 10 + statusExtra + 14
+        return presetButtonRect(index: 0).maxY + 10 + statusExtra + 14
     }
 
     private func chargeBarRect() -> NSRect {
@@ -1129,6 +1793,188 @@ private final class DashboardCanvasView: NSView {
         return NSRect(x: bar.minX - 12, y: bar.minY - 9, width: bar.width + 24, height: bar.height + 18)
     }
 
+    private func impactToggleRect() -> NSRect {
+        let padX: CGFloat = 22
+        return NSRect(
+            x: padX,
+            y: Self.alertStripTopY,
+            width: Self.logicalWidth - padX * 2,
+            height: Self.alertStripHeight
+        )
+    }
+
+    private func impactOverlayListTopY() -> CGFloat {
+        return impactToggleRect().maxY + 4 + Self.alertListTopGap
+    }
+
+    private func impactPageRanges() -> [Range<Int>] {
+        let total = snapshot.alerts.count
+        guard total > 0 else { return [] }
+        let contentW = Self.logicalWidth - 44
+        let listTopY = impactOverlayListTopY()
+        let noteExtra: CGFloat = shouldShowTranslationDownloadNote() ? (impactTranslationNoteHeight() + 8) : 0
+        let panelH = requiredLogicalHeight()
+        let maxHeightWithoutPagination = max(60, panelH - Self.alertOverlayBottomPadding - noteExtra - listTopY)
+
+        var allHeight: CGFloat = 0
+        for alert in snapshot.alerts {
+            allHeight += alertItemHeight(for: alert, contentWidth: contentW)
+        }
+        if allHeight <= maxHeightWithoutPagination {
+            return [0..<total]
+        }
+
+        let maxHeightWithPagination = max(60, maxHeightWithoutPagination - Self.alertPaginationRowHeight - 8)
+        var ranges: [Range<Int>] = []
+        var start = 0
+        while start < total {
+            var end = start
+            var used: CGFloat = 0
+            while end < total {
+                let h = alertItemHeight(for: snapshot.alerts[end], contentWidth: contentW)
+                if end > start && used + h > maxHeightWithPagination {
+                    break
+                }
+                used += h
+                end += 1
+            }
+            ranges.append(start..<end)
+            start = end
+        }
+        return ranges
+    }
+
+    private func impactPageItemRange() -> Range<Int> {
+        let ranges = impactPageRanges()
+        guard !ranges.isEmpty else { return 0..<0 }
+        let page = min(max(0, impactHistoryPage), ranges.count - 1)
+        return ranges[page]
+    }
+
+    private func alertBodyAttributes(color: NSColor? = nil) -> [NSAttributedString.Key: Any] {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byWordWrapping
+        style.lineSpacing = 3.0
+        return [
+            .font: NSFont.systemFont(ofSize: Self.alertFontSize, weight: .regular),
+            .foregroundColor: color ?? charcoal,
+            .paragraphStyle: style
+        ]
+    }
+
+    private func alertEmptyMessage() -> String {
+        switch snapshot.impactStatus {
+        case "verified":
+            return "기록된 차량 알림이 없습니다"
+        case "unsupported":
+            return "응답 형식을 지원하지 않아 확인할 수 없습니다"
+        default:
+            return "차량 알림을 확인할 수 없습니다"
+        }
+    }
+
+    private func alertEmptyAttributes() -> [NSAttributedString.Key: Any] {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byWordWrapping
+        style.lineSpacing = 3.0
+        return [
+            .font: NSFont.systemFont(ofSize: Self.alertFontSize, weight: .regular),
+            .foregroundColor: tertiaryText,
+            .paragraphStyle: style
+        ]
+    }
+
+    private func alertTranslationNoteAttributes(hovered: Bool) -> [NSAttributedString.Key: Any] {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byWordWrapping
+        style.lineSpacing = 2.0
+        return [
+            .font: NSFont.systemFont(ofSize: Self.alertFontSize, weight: .regular),
+            .foregroundColor: hovered ? coolBlue : tertiaryText,
+            .paragraphStyle: style
+        ]
+    }
+
+    private func impactTranslationNoteHeight() -> CGFloat {
+        let contentW = Self.logicalWidth - 44
+        let bounds = (Self.translationDownloadNoteText as NSString).boundingRect(
+            with: NSSize(width: contentW, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: alertTranslationNoteAttributes(hovered: false)
+        )
+        return ceil(bounds.height)
+    }
+
+    private func displayedAlertText(for alert: VehicleAlertItem) -> String {
+        VehicleAlertTranslator.shared.displayText(for: alert.text)
+    }
+
+    private func shouldShowTranslationDownloadNote() -> Bool {
+        VehicleAlertTranslator.shared.needsLanguageDownload
+            && VehicleAlertTranslator.shared.hasUntranslatedEnglish(in: snapshot.alerts)
+    }
+
+    private func alertItemHeight(for alert: VehicleAlertItem, contentWidth: CGFloat) -> CGFloat {
+        let textWidth = max(80, contentWidth - 14)
+        let text = displayedAlertText(for: alert)
+        let bounds = (text as NSString).boundingRect(
+            with: NSSize(width: textWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: alertBodyAttributes()
+        )
+        return Self.alertHeaderLineHeight + ceil(bounds.height) + Self.alertItemSpacing
+    }
+
+    private func impactOverlayListBottomY() -> CGFloat {
+        let noteExtra: CGFloat = shouldShowTranslationDownloadNote() ? (impactTranslationNoteHeight() + 8) : 0
+        let paginationExtra: CGFloat = impactTotalPages > 1 ? (Self.alertPaginationRowHeight + 8) : 0
+        return max(impactOverlayListTopY() + 40, requiredLogicalHeight() - Self.alertOverlayBottomPadding - noteExtra - paginationExtra)
+    }
+
+    private func impactAlertItemRects() -> [(index: Int, rect: NSRect)] {
+        guard isImpactHistoryExpanded, !snapshot.alerts.isEmpty else { return [] }
+        let padX: CGFloat = 22
+        let contentW = Self.logicalWidth - padX * 2
+        var listY = impactOverlayListTopY()
+        let maxBottomY = impactOverlayListBottomY()
+        var result: [(index: Int, rect: NSRect)] = []
+        for idx in impactPageItemRange() {
+            let rawH = alertItemHeight(for: snapshot.alerts[idx], contentWidth: contentW)
+            let clampedH = min(rawH, max(0, maxBottomY - listY))
+            if clampedH > 0 {
+                result.append((idx, NSRect(x: padX, y: listY, width: contentW, height: clampedH)))
+            }
+            listY += rawH
+        }
+        return result
+    }
+
+    private func impactTranslationNoteRect() -> NSRect? {
+        guard isImpactHistoryExpanded, shouldShowTranslationDownloadNote() else { return nil }
+        let padX: CGFloat = 22
+        let h = impactTranslationNoteHeight()
+        let y = requiredLogicalHeight() - Self.alertOverlayBottomPadding - h
+        return NSRect(x: padX, y: y, width: Self.logicalWidth - padX * 2, height: h)
+    }
+
+    private func impactPaginationRowRect() -> NSRect? {
+        guard isImpactHistoryExpanded, impactTotalPages > 1 else { return nil }
+        let padX: CGFloat = 22
+        let noteExtra: CGFloat = shouldShowTranslationDownloadNote() ? (impactTranslationNoteHeight() + 8) : 0
+        let y = requiredLogicalHeight() - Self.alertOverlayBottomPadding - noteExtra - Self.alertPaginationRowHeight
+        return NSRect(x: padX, y: y, width: Self.logicalWidth - padX * 2, height: Self.alertPaginationRowHeight)
+    }
+
+    private func impactPrevPageRect() -> NSRect? {
+        guard let row = impactPaginationRowRect() else { return nil }
+        return NSRect(x: row.minX, y: row.minY, width: 72, height: row.height)
+    }
+
+    private func impactNextPageRect() -> NSRect? {
+        guard let row = impactPaginationRowRect() else { return nil }
+        return NSRect(x: row.maxX - 72, y: row.minY, width: 72, height: row.height)
+    }
+
     private func seatAutoState(for index: Int) -> Bool? {
         switch index {
         case 0: return snapshot.autoSeatClimateLeft
@@ -1137,10 +1983,20 @@ private final class DashboardCanvasView: NSView {
         }
     }
 
-    private func winterButtonRect() -> NSRect {
+    private func presetButtonRect(index: Int) -> NSRect {
         let padX: CGFloat = 22
         let y = tempSliderRowRect().maxY + 8
-        return NSRect(x: padX, y: y, width: 94, height: 26)
+        let width: CGFloat = 108
+        let x = index == 0 ? padX : (Self.logicalWidth - padX - width)
+        return NSRect(x: x, y: y, width: width, height: 46)
+    }
+
+    private func presetCenterRect() -> NSRect {
+        let leftRect = presetButtonRect(index: 0)
+        let rightRect = presetButtonRect(index: 1)
+        let minX = leftRect.maxX + 8
+        let width = max(40, rightRect.minX - minX - 8)
+        return NSRect(x: minX, y: leftRect.minY, width: width, height: leftRect.height)
     }
 
     private func currentDriverTempInt() -> Int? {
@@ -1165,8 +2021,33 @@ private final class DashboardCanvasView: NSView {
     }
 
     private func hitTarget(at logicalPt: NSPoint) -> ControlTarget? {
-        if winterButtonRect().contains(logicalPt) {
-            return .winterButton
+        if impactToggleRect().contains(logicalPt) {
+            return .impactToggle
+        }
+        if isImpactHistoryExpanded {
+            if impactHistoryPage > 0, let prevRect = impactPrevPageRect(), prevRect.contains(logicalPt) {
+                return .impactPrevPage
+            }
+            if impactHistoryPage + 1 < impactTotalPages, let nextRect = impactNextPageRect(), nextRect.contains(logicalPt) {
+                return .impactNextPage
+            }
+            if let noteRect = impactTranslationNoteRect(), noteRect.contains(logicalPt) {
+                return .impactTranslationSettings
+            }
+            for item in impactAlertItemRects() {
+                if item.rect.contains(logicalPt) {
+                    return .impactAlert(item.index)
+                }
+            }
+            return nil
+        }
+        if lockButtonRect().contains(logicalPt) {
+            return .lockButton
+        }
+        for idx in 0..<2 {
+            if presetButtonRect(index: idx).contains(logicalPt) {
+                return .presetButton(idx)
+            }
         }
         if climatePowerButtonRect().contains(logicalPt) {
             return .climatePowerButton
@@ -1191,12 +2072,69 @@ private final class DashboardCanvasView: NSView {
 
     private func tooltip(for target: ControlTarget?) -> String? {
         guard let target = target else { return nil }
+        if target == .impactToggle {
+            return isImpactHistoryExpanded ? "클릭하여 차량 알림 내역 접기" : "클릭하여 차량 알림 내역 펼치기"
+        }
+        if target == .impactPrevPage {
+            return "이전 알림 내역 보기"
+        }
+        if target == .impactNextPage {
+            return "다음 알림 내역 보기"
+        }
+        if target == .impactTranslationSettings {
+            return "클릭하여 시스템 설정 > 언어 및 지역 열기 (번역 언어 다운로드)"
+        }
+        if case .impactAlert(let idx) = target {
+            guard idx >= 0, idx < snapshot.alerts.count else { return nil }
+            let alert = snapshot.alerts[idx]
+            if VehicleAlertTranslator.shared.isTranslated(alert.text) {
+                return "원문: \(alert.text)"
+            }
+            return nil
+        }
+        if case .presetButton(let idx) = target {
+            let preset = idx < presets.count ? presets[idx] : .emptySecond
+            if !preset.isConfigured {
+                return "클릭 또는 우클릭하여 버튼 설정"
+            }
+            switch presetVisualState(for: idx) {
+            case .pendingStart(let sec):
+                return "준비 중 \(sec)초 · 다시 클릭: 대기 중단 · 우클릭: 편집"
+            case .starting:
+                return "전송 중 · 클릭: 5초 후 취소 예약 · 우클릭: 편집"
+            case .cancelPending(let sec, _):
+                return "취소 대기 \(sec)초 · 다시 클릭: 취소 철회 · 우클릭: 편집"
+            case .cancelQueued:
+                return "취소 예약됨 (실행 완료 후 원래 상태로 복원)"
+            case .active:
+                return isCommandBusy
+                    ? "명령 실행 중..."
+                    : "실행 완료 · 클릭: 5초 후 \(preset.displayName) 취소 및 원래 상태 복원 · 우클릭: 편집"
+            case .cancelling:
+                return "원래 상태로 복원 중..."
+            case .cancelled:
+                return "취소됨 · 클릭: 5초 후 \(preset.displayName) 다시 실행 · 우클릭: 편집"
+            case .failed(cancellable: true):
+                return isCommandBusy
+                    ? "명령 실행 중..."
+                    : "일부 실패 · 클릭: 5초 후 취소 및 복원 시도 · 우클릭: 편집"
+            case .failed(cancellable: false):
+                return "실행 실패 · 클릭: 5초 후 \(preset.displayName) 다시 실행 · 우클릭: 편집"
+            case .idle:
+                if isInteractionDisabled {
+                    return isCommandBusy ? "명령 실행 중..." : "잠시 후 다시 시도..."
+                }
+                return "클릭: 5초 후 \(preset.displayName) 실행 (\(preset.summaryText)) · 우클릭: 편집"
+            }
+        }
         if isInteractionDisabled {
             return isCommandBusy ? "명령 실행 중..." : "잠시 후 다시 시도..."
         }
         switch target {
-        case .winterButton:
-            return "클릭하여 겨울 준비 실행 (22° · 1·2열 열선 2단 · 핸들 열선)"
+        case .lockButton:
+            return lockNextActionText
+        case .presetButton:
+            return nil
         case .climatePowerButton:
             return snapshot.isClimateOn == true ? "클릭하여 공조 끄기" : "클릭하여 공조 켜기"
         case .tempSlider:
@@ -1210,12 +2148,33 @@ private final class DashboardCanvasView: NSView {
             return spec.supportsCooling
                 ? "\(spec.name) 클릭하여 자동·열선·통풍 순환"
                 : "\(spec.name) 클릭하여 열선 순환"
+        case .impactToggle:
+            return isImpactHistoryExpanded ? "클릭하여 차량 알림 내역 접기" : "클릭하여 차량 알림 내역 펼치기"
+        case .impactPrevPage:
+            return "이전 알림 내역 보기"
+        case .impactNextPage:
+            return "다음 알림 내역 보기"
+        case .impactAlert:
+            return nil
+        case .impactTranslationSettings:
+            return "클릭하여 시스템 설정 > 언어 및 지역 열기 (번역 언어 다운로드)"
         }
     }
 
     private func updateCursorAndTooltip(for target: ControlTarget?) {
         self.toolTip = tooltip(for: target)
-        if target != nil && !isInteractionDisabled {
+        if case .impactAlert = target {
+            NSCursor.arrow.set()
+            return
+        }
+        let isLocalImpactControl = (target == .impactToggle || target == .impactPrevPage || target == .impactNextPage || target == .impactTranslationSettings)
+        let isClickablePreset: Bool = {
+            if case .presetButton(let idx) = target {
+                return isPresetClickable(index: idx)
+            }
+            return false
+        }()
+        if isLocalImpactControl || isClickablePreset || (target != nil && !isInteractionDisabled) {
             NSCursor.pointingHand.set()
         } else {
             NSCursor.arrow.set()
@@ -1247,10 +2206,50 @@ private final class DashboardCanvasView: NSView {
         NSCursor.arrow.set()
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        if isImpactHistoryExpanded {
+            return
+        }
+        let pt = logicalPoint(from: event)
+        if case .presetButton(let idx) = hitTarget(at: pt) {
+            pressedTarget = nil
+            onEditPreset?(idx)
+            return
+        }
+        super.rightMouseDown(with: event)
+    }
+
     override func mouseDown(with event: NSEvent) {
-        guard !isCommandBusy else { return }
         let pt = logicalPoint(from: event)
         guard let target = hitTarget(at: pt) else { return }
+        if case .presetButton(let idx) = target, event.modifierFlags.contains(.control) {
+            pressedTarget = nil
+            onEditPreset?(idx)
+            return
+        }
+        if case .impactAlert = target {
+            return
+        }
+        if target == .lockButton {
+            // The second half of a double-click must not reverse the first.
+            guard event.clickCount == 1, isLockButtonEnabled else { return }
+            pressedLockAction = nextLockAction
+            pressedTarget = target
+            needsDisplay = true
+            return
+        }
+        if target == .impactToggle || target == .impactPrevPage || target == .impactNextPage || target == .impactTranslationSettings {
+            pressedTarget = target
+            needsDisplay = true
+            return
+        }
+        if case .presetButton(let idx) = target {
+            guard isPresetClickable(index: idx) else { return }
+            pressedTarget = target
+            needsDisplay = true
+            return
+        }
+        guard !isCommandBusy else { return }
         if case .seat = target {
             // Seat cycling is only blocked by isCommandBusy, not the 2s lockout.
         } else if isInteractionDisabled {
@@ -1364,8 +2363,47 @@ private final class DashboardCanvasView: NSView {
         guard let pressed = pressedTarget else { return }
         pressedTarget = nil
         needsDisplay = true
-        guard !isCommandBusy else { return }
         guard hitTarget(at: pt) == pressed else { return }
+
+        if pressed == .impactToggle {
+            toggleImpactHistory()
+            return
+        }
+        if pressed == .impactPrevPage {
+            if impactHistoryPage > 0 {
+                impactHistoryPage -= 1
+                needsDisplay = true
+            }
+            return
+        }
+        if pressed == .impactNextPage {
+            if impactHistoryPage + 1 < impactTotalPages {
+                impactHistoryPage += 1
+                needsDisplay = true
+            }
+            return
+        }
+        if pressed == .impactTranslationSettings {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension") {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+
+        if case .presetButton(let idx) = pressed {
+            guard idx < presets.count else { return }
+            let preset = presets[idx]
+            if !preset.isConfigured {
+                onEditPreset?(idx)
+                return
+            }
+            guard isPresetClickable(index: idx) else { return }
+            cancelPendingSeatCycle()
+            emitPresetCommand(index: idx, preset: preset)
+            return
+        }
+
+        guard !isCommandBusy else { return }
 
         if case .seat(let idx) = pressed {
             handleSeatClick(idx)
@@ -1376,15 +2414,20 @@ private final class DashboardCanvasView: NSView {
         cancelPendingSeatCycle()
 
         switch pressed {
-        case .winterButton:
-            emitCommand("winter")
+        case .lockButton:
+            if let action = pressedLockAction {
+                pressedLockAction = nil
+                performLockAction(action)
+            }
+        case .presetButton:
+            break
         case .climatePowerButton:
             let cmd = (snapshot.isClimateOn == true) ? "off" : "on"
             emitCommand(cmd)
         case .steeringWheel:
             let isOn = (snapshot.steeringWheelHeater == true) || ((snapshot.steeringWheelHeatLevel ?? 0) > 0)
             emitCommand(isOn ? "wheel:0" : "wheel:1")
-        case .seat, .tempSlider, .chargeLimitBar:
+        case .seat, .tempSlider, .chargeLimitBar, .impactToggle, .impactPrevPage, .impactNextPage, .impactAlert, .impactTranslationSettings:
             break
         }
     }
@@ -1423,6 +2466,11 @@ private final class DashboardCanvasView: NSView {
         isDarkMode
             ? NSColor(calibratedRed: 0.09, green: 0.095, blue: 0.105, alpha: 0.92)
             : NSColor(calibratedWhite: 0.985, alpha: 0.84)
+    }
+    private var opaqueOverlayBg: NSColor {
+        isDarkMode
+            ? NSColor(calibratedRed: 0.10, green: 0.105, blue: 0.115, alpha: 1.0)
+            : NSColor(calibratedWhite: 0.985, alpha: 1.0)
     }
     private var borderColor: NSColor {
         isDarkMode
@@ -1520,7 +2568,7 @@ private final class DashboardCanvasView: NSView {
     func requiredLogicalHeight() -> CGFloat {
         let bannerExtra: CGFloat = hasStatusBanner ? 22 : 0
         let statusExtra: CGFloat = hasCommandStatus ? 22 : 0
-        let baseNonCharging: CGFloat = 626 + bannerExtra + statusExtra
+        let baseNonCharging: CGFloat = 662 + bannerExtra + statusExtra
         let chargingExtra: CGFloat = snapshot.isCharging ? 68 : 0
         return baseNonCharging + chargingExtra
     }
@@ -1536,19 +2584,39 @@ private final class DashboardCanvasView: NSView {
         let h = requiredLogicalHeight()
         let fullRect = NSRect(x: 0, y: 0, width: w, height: h)
 
-        // Frosted pearl white surface tint + fine hairline border
         let outerPath = NSBezierPath(roundedRect: fullRect, xRadius: 18, yRadius: 18)
+        let strokePath = NSBezierPath(roundedRect: fullRect.insetBy(dx: 0.5, dy: 0.5), xRadius: 17.5, yRadius: 17.5)
+
+        let padX: CGFloat = 22
+        let contentW = w - padX * 2
+
+        if isImpactHistoryExpanded {
+            // Opaque full-panel overlay covering the vehicle dashboard at identical size/position
+            opaqueOverlayBg.setFill()
+            outerPath.fill()
+
+            borderColor.setStroke()
+            strokePath.lineWidth = 1.0
+            strokePath.stroke()
+
+            drawImpactTopBar(x: padX, width: contentW)
+            drawExpandedImpactOverlay(x: padX, width: contentW, ctx: ctx)
+            ctx.restoreGState()
+            return
+        }
+
+        // Frosted pearl white surface tint + fine hairline border
         bgTint.setFill()
         outerPath.fill()
 
-        let strokePath = NSBezierPath(roundedRect: fullRect.insetBy(dx: 0.5, dy: 0.5), xRadius: 17.5, yRadius: 17.5)
         borderColor.setStroke()
         strokePath.lineWidth = 1.0
         strokePath.stroke()
 
-        let padX: CGFloat = 22
-        let contentW = w - padX * 2
-        var y: CGFloat = 20
+        // 0. Top thin 10pt vehicle alert bar
+        drawImpactTopBar(x: padX, width: contentW)
+
+        var y: CGFloat = headerTopY()
 
         // 1. Header (no divider below)
         y = drawHeader(x: padX, y: y, width: contentW)
@@ -1565,10 +2633,15 @@ private final class DashboardCanvasView: NSView {
         // 3a. Always-visible thin horizontal temperature slider (16..28°C)
         drawTempSliderRow()
 
-        // 3b. Small understated Winter Preset Button + fixed-area seat hover/pending label beside it
-        drawWinterButton(rect: winterButtonRect())
-        drawSeatPreviewLabel(beside: winterButtonRect(), rightEdge: w - padX)
-        y = winterButtonRect().maxY + 10
+        // 3b. Two symmetric preset buttons at left/right edges + centered seat/preset summary between them
+        let leftPresetRect = presetButtonRect(index: 0)
+        let rightPresetRect = presetButtonRect(index: 1)
+        let centerRect = presetCenterRect()
+        drawPresetButton(index: 0, rect: leftPresetRect)
+        drawPresetButton(index: 1, rect: rightPresetRect)
+        drawSeatPreviewLabel(in: centerRect)
+        drawPresetSummaryLabel(in: centerRect)
+        y = leftPresetRect.maxY + 10
 
         // 3c. Optional concise command status line
         if hasCommandStatus {
@@ -1589,27 +2662,14 @@ private final class DashboardCanvasView: NSView {
     // MARK: - Section 1: Header
 
     private func drawHeader(x: CGFloat, y: CGFloat, width: CGFloat) -> CGFloat {
-        // Left: Bold Model Y L + lock status underneath (no padlock icon/badge)
+        // Left: Bold Model Y L + lock button underneath (no padlock icon/badge)
         let titleAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 17, weight: .bold),
             .foregroundColor: charcoal
         ]
         ("Model Y L" as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: titleAttrs)
 
-        let lockText: String
-        let lockColor: NSColor
-        if let locked = snapshot.locked {
-            lockText = locked ? "차량 잠김" : "잠금 해제"
-            lockColor = locked ? emerald : warningRed
-        } else {
-            lockText = "잠금 미확인"
-            lockColor = tertiaryText
-        }
-        let lockAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: lockColor
-        ]
-        (lockText as NSString).draw(at: NSPoint(x: x, y: y + 23), withAttributes: lockAttrs)
+        drawLockButton()
 
         // Right top: subtle clock symbol + measured time (HH:mm:ss today, MM/dd HH:mm:ss if older)
         let timeText: String
@@ -2721,7 +3781,9 @@ private final class DashboardCanvasView: NSView {
         // Car left visible boundary at rear port is carRect.minX + 12 (x=166pt at 456pt logical width)
         let portPt = NSPoint(x: carRect.minX + 12.0, y: carRect.minY + carRect.height * 0.85)
         let isDoorOpen = snapshot.chargePortDoorOpen == true
-        let latch = snapshot.chargePortLatch?.lowercased()
+        // Explicit Disconnected overrides a stale Engaged/Blocking latch; absent state keeps latch behavior.
+        let disconnected = snapshot.chargingState?.lowercased() == "disconnected"
+        let latch = disconnected ? nil : snapshot.chargePortLatch?.lowercased()
         let latchEngaged = latch == "engaged"
         let hasCable = latchEngaged || snapshot.isCharging
 
@@ -3036,7 +4098,22 @@ private final class DashboardCanvasView: NSView {
         drawClimatePowerButton(alphaFactor: isInteractionDisabled ? 0.55 : 1.0)
     }
 
-    private func drawSeatPreviewLabel(beside winterRect: NSRect, rightEdge: CGFloat) {
+    private func drawCenteredTruncatedText(_ text: String, in rect: NSRect, attributes: [NSAttributedString.Key: Any]) {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineBreakMode = .byTruncatingTail
+        var attrs = attributes
+        attrs[.paragraphStyle] = style
+        let size = (text as NSString).size(withAttributes: attrs)
+        let drawY = rect.midY - size.height / 2.0
+        (text as NSString).draw(
+            with: NSRect(x: rect.minX, y: drawY, width: rect.width, height: ceil(size.height)),
+            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+            attributes: attrs
+        )
+    }
+
+    private func drawSeatPreviewLabel(in centerRect: NSRect) {
         let targetIdx: Int?
         let phase: SeatCyclePhase
         let isPending: Bool
@@ -3055,7 +4132,7 @@ private final class DashboardCanvasView: NSView {
 
         let seatName = Self.seatSpecs[idx].name
         let phaseText = seatPhaseKoreanLabel(phase)
-        let label = isPending ? "\(seatName) · \(phaseText)" : "\(seatName) · \(phaseText)"
+        let label = "\(seatName) · \(phaseText)"
 
         let accent: NSColor = {
             switch phase {
@@ -3066,91 +4143,240 @@ private final class DashboardCanvasView: NSView {
             }
         }()
 
-        let startX = winterRect.maxX + 10
-        let availW = max(40, rightEdge - startX)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11, weight: isPending ? .semibold : .medium),
             .foregroundColor: accent.withAlphaComponent(isCommandBusy ? 0.50 : 0.95)
         ]
-        drawTruncatedText(label, in: NSRect(x: startX, y: winterRect.minY + 6, width: availW, height: 16), attributes: attrs)
+        drawCenteredTruncatedText(label, in: centerRect, attributes: attrs)
     }
 
-    private func drawWinterButton(rect: NSRect) {
-        let isHovered = (hoveredTarget == .winterButton) && !isInteractionDisabled
-        let isPressed = (pressedTarget == .winterButton) && !isInteractionDisabled
-        let alphaFactor: CGFloat = isInteractionDisabled ? 0.50 : 1.0
+    private func drawPresetButton(index: Int, rect: NSRect) {
+        let preset = index < presets.count ? presets[index] : .emptySecond
+        let configured = preset.isConfigured
+        let visualState = presetVisualState(for: index)
+        let isEngaged: Bool = {
+            guard configured else { return false }
+            switch visualState {
+            case .idle, .cancelled:
+                return false
+            case .pendingStart, .starting, .active, .cancelPending, .cancelQueued, .cancelling, .failed:
+                return true
+            }
+        }()
+        let clickable = isPresetClickable(index: index)
+        let disabled = configured && !clickable
+        let isHovered = (hoveredTarget == .presetButton(index)) && clickable
+        let isPressed = (pressedTarget == .presetButton(index)) && clickable
+        let alphaFactor: CGFloat = (disabled && !isEngaged) ? 0.50 : (visualState == .cancelQueued || visualState == .cancelling ? 0.82 : 1.0)
 
         let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
 
-        // Restrained blue tint + hairline contrast
+        let isCancelOrFailWarning: Bool = {
+            switch visualState {
+            case .cancelPending, .cancelQueued, .failed:
+                return true
+            default:
+                return false
+            }
+        }()
+        let isStartCountdown: Bool = {
+            if case .pendingStart = visualState { return true }
+            return false
+        }()
+        let isConfirmedActive = (visualState == .active)
+
         let fillColor: NSColor
-        if isDarkMode {
-            if isPressed {
-                fillColor = NSColor(calibratedRed: 0.20, green: 0.34, blue: 0.48, alpha: 0.55)
-            } else if isHovered {
-                fillColor = NSColor(calibratedRed: 0.22, green: 0.36, blue: 0.52, alpha: 0.42)
+        if configured {
+            if isCancelOrFailWarning {
+                if isDarkMode {
+                    fillColor = NSColor(calibratedRed: 0.62, green: 0.22, blue: 0.20, alpha: isPressed ? 0.78 : (isHovered ? 0.68 : 0.56))
+                } else {
+                    fillColor = NSColor(calibratedRed: 0.99, green: 0.85, blue: 0.84, alpha: isPressed ? 0.98 : (isHovered ? 0.96 : 0.92))
+                }
+            } else if isStartCountdown {
+                if isDarkMode {
+                    fillColor = NSColor(calibratedRed: 0.54, green: 0.36, blue: 0.14, alpha: isPressed ? 0.76 : (isHovered ? 0.66 : 0.54))
+                } else {
+                    fillColor = NSColor(calibratedRed: 1.00, green: 0.91, blue: 0.78, alpha: isPressed ? 0.98 : (isHovered ? 0.95 : 0.90))
+                }
+            } else if isConfirmedActive {
+                if isDarkMode {
+                    fillColor = NSColor(calibratedRed: 0.12, green: 0.44, blue: 0.32, alpha: isPressed ? 0.78 : (isHovered ? 0.68 : 0.56))
+                } else {
+                    fillColor = NSColor(calibratedRed: 0.82, green: 0.96, blue: 0.89, alpha: isPressed ? 0.98 : (isHovered ? 0.96 : 0.92))
+                }
+            } else if isEngaged {
+                if isDarkMode {
+                    fillColor = NSColor(calibratedRed: 0.18, green: 0.40, blue: 0.62, alpha: isPressed ? 0.72 : (isHovered ? 0.64 : 0.54))
+                } else {
+                    fillColor = NSColor(calibratedRed: 0.79, green: 0.90, blue: 1.00, alpha: isPressed ? 0.98 : (isHovered ? 0.96 : 0.92))
+                }
+            } else if isDarkMode {
+                fillColor = NSColor(calibratedRed: 0.18, green: 0.28, blue: 0.40, alpha: isPressed ? 0.55 : (isHovered ? 0.42 : 0.30))
             } else {
-                fillColor = NSColor(calibratedRed: 0.18, green: 0.28, blue: 0.40, alpha: 0.30)
+                fillColor = NSColor(calibratedRed: 0.91, green: 0.95, blue: 1.00, alpha: isPressed ? 0.90 : (isHovered ? 0.92 : 0.82))
             }
         } else {
-            if isPressed {
-                fillColor = NSColor(calibratedRed: 0.80, green: 0.89, blue: 0.98, alpha: 0.90)
-            } else if isHovered {
-                fillColor = NSColor(calibratedRed: 0.86, green: 0.93, blue: 1.00, alpha: 0.92)
+            if isDarkMode {
+                fillColor = NSColor(calibratedWhite: 1.0, alpha: isPressed ? 0.16 : (isHovered ? 0.12 : 0.06))
             } else {
-                fillColor = NSColor(calibratedRed: 0.91, green: 0.95, blue: 1.00, alpha: 0.82)
+                fillColor = NSColor(calibratedWhite: 0.0, alpha: isPressed ? 0.11 : (isHovered ? 0.075 : 0.04))
             }
         }
 
         fillColor.withAlphaComponent(fillColor.alphaComponent * alphaFactor).setFill()
         path.fill()
 
-        let strokeColor: NSColor = isDarkMode
-            ? coolBlue.withAlphaComponent((isHovered ? 0.50 : 0.28) * alphaFactor)
-            : coolBlue.withAlphaComponent((isHovered ? 0.42 : 0.24) * alphaFactor)
+        let strokeColor: NSColor
+        if configured {
+            if isCancelOrFailWarning {
+                strokeColor = warningRed.withAlphaComponent((isHovered ? 0.98 : 0.85) * alphaFactor)
+            } else if isStartCountdown {
+                strokeColor = heatOrange.withAlphaComponent((isHovered ? 0.96 : 0.82) * alphaFactor)
+            } else if isConfirmedActive {
+                strokeColor = emerald.withAlphaComponent((isHovered ? 0.98 : 0.85) * alphaFactor)
+            } else if isEngaged {
+                strokeColor = coolBlue.withAlphaComponent((isHovered ? 0.95 : 0.82) * alphaFactor)
+            } else {
+                strokeColor = isDarkMode
+                    ? coolBlue.withAlphaComponent((isHovered ? 0.50 : 0.28) * alphaFactor)
+                    : coolBlue.withAlphaComponent((isHovered ? 0.42 : 0.24) * alphaFactor)
+            }
+        } else {
+            strokeColor = borderColor.withAlphaComponent((isHovered ? 0.55 : 0.30) * alphaFactor)
+        }
         strokeColor.setStroke()
-        path.lineWidth = 0.85
+        path.lineWidth = isEngaged ? 1.4 : 0.85
         path.stroke()
 
-        // Fine snowflake symbol + "겨울 준비" title inside ~94x26 button
-        let iconSize: CGFloat = 11.5
-        let titleText = "겨울 준비"
-        let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
-            .foregroundColor: charcoal.withAlphaComponent(alphaFactor)
+        let statusText: String = {
+            if !configured { return "클릭해 설정" }
+            switch visualState {
+            case .idle:
+                return ""
+            case .pendingStart(let sec):
+                return "준비 \(sec)초 · 중단"
+            case .starting:
+                return "전송 중 · 취소"
+            case .active:
+                return "실행됨 · 취소"
+            case .cancelPending(let sec, _):
+                return "취소 \(sec)초 · 철회"
+            case .cancelQueued:
+                return "취소 예약됨"
+            case .cancelling:
+                return "복원 중…"
+            case .cancelled:
+                return "취소됨"
+            case .failed(cancellable: true):
+                return "일부 실패 · 취소"
+            case .failed(cancellable: false):
+                return "실행 실패"
+            }
+        }()
+
+        let statusColor: NSColor = {
+            if !configured { return tertiaryText }
+            switch visualState {
+            case .idle, .cancelled: return secondaryText
+            case .pendingStart: return heatOrange
+            case .starting, .cancelling: return coolBlue
+            case .active: return emerald
+            case .cancelPending, .cancelQueued, .failed: return warningRed
+            }
+        }()
+
+        // Preset name (single line; sole content while idle, otherwise top row)
+        let nameText = preset.displayName
+        let nameAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: configured ? .semibold : .medium),
+            .foregroundColor: (configured ? charcoal : secondaryText).withAlphaComponent(alphaFactor)
         ]
-        let titleSize = (titleText as NSString).size(withAttributes: titleAttrs)
-        let gap: CGFloat = 5
-        let contentW = iconSize + gap + titleSize.width
-        let startX = rect.midX - contentW / 2.0
+        let padH: CGFloat = 6
+        let nameRect: NSRect
+        if statusText.isEmpty {
+            // Idle: remove the "대기" badge and center the name both ways in the 46pt button.
+            nameRect = rect
+        } else {
+            nameRect = NSRect(x: rect.minX + padH, y: rect.minY + 9.5, width: rect.width - padH * 2, height: 14)
+        }
+        drawCenteredTruncatedText(nameText, in: nameRect, attributes: nameAttrs)
 
-        drawSymbol(
-            named: "snowflake",
-            in: NSRect(x: startX, y: rect.midY - iconSize / 2.0, width: iconSize, height: iconSize),
-            color: coolBlue.withAlphaComponent(alphaFactor)
-        )
-        (titleText as NSString).draw(
-            at: NSPoint(x: startX + iconSize + gap, y: rect.midY - titleSize.height / 2.0 - 0.5),
-            withAttributes: titleAttrs
-        )
+        // Bottom row: persistent state / action badge (clearly separated from user name)
+        guard !statusText.isEmpty else { return }
+        let statusAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: isEngaged ? .semibold : .medium),
+            .foregroundColor: statusColor.withAlphaComponent(alphaFactor)
+        ]
+        let bottomRect = NSRect(x: rect.minX + 4, y: rect.minY + 24, width: rect.width - 8, height: 13)
+        drawCenteredTruncatedText(statusText, in: bottomRect, attributes: statusAttrs)
+    }
 
-        // Secondary text beside the button, outside its hit rect (no lightning)
+    private func drawPresetSummaryLabel(in centerRect: NSRect) {
         if pendingSeatCycle != nil { return }
         if case .seat = hoveredTarget { return }
-        let detailText = "22° · 1·2열 열선 2단 · 핸들 열선"
+
+        let activeIndex: Int
+        if case .presetButton(let idx) = hoveredTarget, idx < presets.count {
+            activeIndex = idx
+        } else if let priorityIdx = presetStates.firstIndex(where: {
+            switch $0 {
+            case .pendingStart, .starting, .cancelPending, .cancelQueued, .cancelling, .active, .failed:
+                return true
+            case .idle, .cancelled:
+                return false
+            }
+        }) {
+            activeIndex = priorityIdx
+        } else if let cancelledIdx = presetStates.firstIndex(where: { $0 == .cancelled }) {
+            activeIndex = cancelledIdx
+        } else {
+            activeIndex = 0
+        }
+        let preset = activeIndex < presets.count ? presets[activeIndex] : .emptySecond
+        let visualState = presetVisualState(for: activeIndex)
+
+        let detailText: String
+        let textColor: NSColor
+        switch visualState {
+        case .pendingStart(let sec):
+            detailText = "\(preset.displayName) 준비 \(sec)초 · 재클릭 중단"
+            textColor = heatOrange
+        case .starting:
+            detailText = "\(preset.displayName) 전송 중 · 클릭 시 취소 예약"
+            textColor = coolBlue
+        case .active:
+            detailText = "\(preset.displayName) 실행 완료 · 취소 가능"
+            textColor = emerald
+        case .cancelPending(let sec, _):
+            detailText = "\(preset.displayName) 취소 \(sec)초 · 재클릭 철회"
+            textColor = warningRed
+        case .cancelQueued:
+            detailText = "\(preset.displayName) 취소 예약됨 · 완료 후 복원"
+            textColor = warningRed
+        case .cancelling:
+            detailText = "\(preset.displayName) 원래 상태로 복원 중"
+            textColor = coolBlue
+        case .cancelled:
+            detailText = "\(preset.displayName) 취소됨 · 원래 상태 복원"
+            textColor = secondaryText
+        case .failed(cancellable: true):
+            detailText = "\(preset.displayName) 일부 실패 · 클릭 시 취소"
+            textColor = warningRed
+        case .failed(cancellable: false):
+            detailText = "\(preset.displayName) 실행 실패"
+            textColor = warningRed
+        case .idle:
+            detailText = preset.summaryText
+            textColor = secondaryText
+        }
+
+        let alphaFactor: CGFloat = (visualState == .idle && isInteractionDisabled) ? 0.50 : 1.0
         let detailAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11, weight: .regular),
-            .foregroundColor: secondaryText.withAlphaComponent(alphaFactor)
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: visualState == .idle ? .regular : .medium),
+            .foregroundColor: textColor.withAlphaComponent(alphaFactor)
         ]
-        let detailX = rect.maxX + 10
-        let availDetailW = max(40, (Self.logicalWidth - 22) - detailX)
-        let detailSize = (detailText as NSString).size(withAttributes: detailAttrs)
-        let detailY = rect.midY - detailSize.height / 2.0
-        drawTruncatedText(
-            detailText,
-            in: NSRect(x: detailX, y: detailY, width: availDetailW, height: detailSize.height),
-            attributes: detailAttrs
-        )
+        drawCenteredTruncatedText(detailText, in: centerRect, attributes: detailAttrs)
     }
 
     private func drawCommandStatus(x: CGFloat, y: CGFloat, width: CGFloat) {
@@ -3333,6 +4559,174 @@ private final class DashboardCanvasView: NSView {
                 tertiaryStr,
                 in: NSRect(x: x, y: curY, width: width, height: 15),
                 attributes: tertiaryAttrs
+            )
+        }
+    }
+
+    private static let impactDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.calendar = Calendar.autoupdatingCurrent
+        df.locale = Locale(identifier: "ko_KR")
+        df.dateFormat = "yyyy.MM.dd HH:mm"
+        return df
+    }()
+
+    private func drawImpactTopBar(x: CGFloat, width: CGFloat) {
+        let rowRect = impactToggleRect()
+        let isHovered = hoveredTarget == .impactToggle
+        let isPressed = pressedTarget == .impactToggle
+
+        if isHovered || isPressed {
+            let highlightRect = rowRect.insetBy(dx: -6, dy: -1)
+            let fill: NSColor = isDarkMode
+                ? NSColor(calibratedWhite: 1.0, alpha: isPressed ? 0.12 : 0.06)
+                : NSColor(calibratedWhite: 0.0, alpha: isPressed ? 0.08 : 0.04)
+            fill.setFill()
+            NSBezierPath(roundedRect: highlightRect, xRadius: 5, yRadius: 5).fill()
+        }
+
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: Self.alertStripFontSize, weight: .medium),
+            .foregroundColor: snapshot.hasUnreadAlert ? warningRed : secondaryText
+        ]
+        let labelSize = ("차량 알림" as NSString).size(withAttributes: labelAttrs)
+        let textY = rowRect.minY + floor((rowRect.height - labelSize.height) / 2.0)
+        ("차량 알림" as NSString).draw(at: NSPoint(x: rowRect.minX, y: textY), withAttributes: labelAttrs)
+
+        let chevronSize: CGFloat = 9.5
+        let chevronRect = NSRect(
+            x: rowRect.maxX - chevronSize,
+            y: rowRect.midY - chevronSize / 2.0,
+            width: chevronSize,
+            height: chevronSize
+        )
+        drawSymbol(
+            named: isImpactHistoryExpanded ? "chevron.up" : "chevron.down",
+            in: chevronRect,
+            color: secondaryText
+        )
+
+        let latestText: String
+        let latestColor: NSColor
+        if let latest = snapshot.alerts.first {
+            latestText = "\(Self.impactDateFormatter.string(from: latest.occurredAt)) · \(snapshot.alerts.count)건"
+            latestColor = charcoal
+        } else if snapshot.impactStatus == "verified" {
+            latestText = "기록 없음"
+            latestColor = tertiaryText
+        } else {
+            latestText = "확인 불가"
+            latestColor = tertiaryText
+        }
+        let latestAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: Self.alertStripFontSize, weight: .medium),
+            .foregroundColor: latestColor
+        ]
+        drawRightAligned(latestText, rightX: chevronRect.minX - 6, y: textY, attributes: latestAttrs)
+
+        drawHairline(x: x, y: rowRect.maxY + 3, width: width)
+    }
+
+    private func drawExpandedImpactOverlay(x: CGFloat, width: CGFloat, ctx: CGContext) {
+        let listTopY = impactOverlayListTopY()
+        let listBottomY = impactOverlayListBottomY()
+        let listClipRect = NSRect(x: x, y: listTopY, width: width, height: max(0, listBottomY - listTopY))
+
+        ctx.saveGState()
+        ctx.clip(to: listClipRect)
+
+        var listY = listTopY
+        if snapshot.alerts.isEmpty {
+            let emptyMessage = alertEmptyMessage()
+            let emptyAttrs = alertEmptyAttributes()
+            let emptyBounds = (emptyMessage as NSString).boundingRect(
+                with: NSSize(width: width, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: emptyAttrs
+            )
+            (emptyMessage as NSString).draw(
+                with: NSRect(x: x, y: listY, width: width, height: ceil(emptyBounds.height)),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: emptyAttrs
+            )
+        } else {
+            let textWidth = max(80, width - 14)
+            let range = impactPageItemRange()
+            for idx in range {
+                let alert = snapshot.alerts[idx]
+                let isHighlightedUnread = highlightedUnreadAlertIDs.contains(alert.id)
+                let headerColor = (alert.isImpact || isHighlightedUnread) ? warningRed : secondaryText
+                let headerAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: Self.alertFontSize, weight: alert.isImpact ? .semibold : .medium),
+                    .foregroundColor: headerColor
+                ]
+                let timeLine = alert.isImpact
+                    ? "•  \(Self.impactDateFormatter.string(from: alert.occurredAt)) · 충격"
+                    : "•  \(Self.impactDateFormatter.string(from: alert.occurredAt))"
+                (timeLine as NSString).draw(at: NSPoint(x: x + 2, y: listY), withAttributes: headerAttrs)
+
+                let displayText = displayedAlertText(for: alert)
+                let rowBodyAttrs = alertBodyAttributes(color: isHighlightedUnread ? warningRed : charcoal)
+                let bodyBounds = (displayText as NSString).boundingRect(
+                    with: NSSize(width: textWidth, height: .greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: rowBodyAttrs
+                )
+                let bodyHeight = ceil(bodyBounds.height)
+                (displayText as NSString).draw(
+                    with: NSRect(x: x + 14, y: listY + Self.alertHeaderLineHeight, width: textWidth, height: bodyHeight),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: rowBodyAttrs
+                )
+                listY += Self.alertHeaderLineHeight + bodyHeight + Self.alertItemSpacing
+            }
+        }
+        ctx.restoreGState()
+
+        if impactTotalPages > 1, let pageRow = impactPaginationRowRect() {
+            let page = min(max(0, impactHistoryPage), impactTotalPages - 1)
+            let canPrev = page > 0
+            let canNext = page + 1 < impactTotalPages
+
+            drawHairline(x: x, y: pageRow.minY - 5, width: width)
+
+            if let prevRect = impactPrevPageRect() {
+                let prevColor = canPrev ? ((hoveredTarget == .impactPrevPage || pressedTarget == .impactPrevPage) ? charcoal : secondaryText) : tertiaryText.withAlphaComponent(0.45)
+                let prevAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: Self.alertFontSize, weight: canPrev ? .medium : .regular),
+                    .foregroundColor: prevColor
+                ]
+                ("‹ 이전" as NSString).draw(at: NSPoint(x: prevRect.minX + 2, y: prevRect.minY + 3), withAttributes: prevAttrs)
+            }
+
+            let indicator = "\(page + 1) / \(impactTotalPages) (총 \(snapshot.alerts.count)건)"
+            let indicatorAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: Self.alertFontSize, weight: .regular),
+                .foregroundColor: tertiaryText
+            ]
+            let indSize = (indicator as NSString).size(withAttributes: indicatorAttrs)
+            (indicator as NSString).draw(
+                at: NSPoint(x: pageRow.midX - indSize.width / 2.0, y: pageRow.minY + 3),
+                withAttributes: indicatorAttrs
+            )
+
+            if let nextRect = impactNextPageRect() {
+                let nextColor = canNext ? ((hoveredTarget == .impactNextPage || pressedTarget == .impactNextPage) ? charcoal : secondaryText) : tertiaryText.withAlphaComponent(0.45)
+                let nextAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: Self.alertFontSize, weight: canNext ? .medium : .regular),
+                    .foregroundColor: nextColor
+                ]
+                drawRightAligned("다음 ›", rightX: nextRect.maxX - 2, y: nextRect.minY + 3, attributes: nextAttrs)
+            }
+        }
+
+        if let noteRect = impactTranslationNoteRect() {
+            let isNoteHovered = hoveredTarget == .impactTranslationSettings || pressedTarget == .impactTranslationSettings
+            let noteAttrs = alertTranslationNoteAttributes(hovered: isNoteHovered)
+            (Self.translationDownloadNoteText as NSString).draw(
+                with: noteRect,
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: noteAttrs
             )
         }
     }
@@ -3523,5 +4917,369 @@ private final class DashboardCanvasView: NSView {
         let yOffset = max(0, (originalSize.height - finalSize.height) * 0.5)
         let drawRect = NSRect(x: rect.minX, y: rect.minY + yOffset, width: rect.width, height: max(rect.height, finalSize.height))
         nsText.draw(in: drawRect, withAttributes: merged)
+    }
+}
+
+// MARK: - Vehicle Alerts Accessibility Element
+
+private final class ImpactToggleAccessibilityElement: NSAccessibilityElement {
+    private weak var canvas: DashboardCanvasView?
+
+    init(canvas: DashboardCanvasView) {
+        self.canvas = canvas
+        super.init()
+    }
+
+    override func accessibilityParent() -> Any? {
+        canvas
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? {
+        .button
+    }
+
+    override func accessibilityIdentifier() -> String {
+        "vehicleAlertsToggle"
+    }
+
+    override func accessibilityTitle() -> String? {
+        canvas?.impactToggleAccessibilityTitle()
+    }
+
+    override func accessibilityFrame() -> NSRect {
+        canvas?.impactToggleAccessibilityFrame() ?? .zero
+    }
+
+    override func isAccessibilityEnabled() -> Bool {
+        true
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let canvas = canvas else { return false }
+        canvas.toggleImpactHistoryFromAccessibility()
+        return true
+    }
+}
+
+// MARK: - Lock Accessibility Element
+
+private final class LockAccessibilityElement: NSAccessibilityElement {
+    private weak var canvas: DashboardCanvasView?
+
+    init(canvas: DashboardCanvasView) {
+        self.canvas = canvas
+        super.init()
+    }
+
+    override func accessibilityParent() -> Any? {
+        canvas
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? {
+        .button
+    }
+
+    override func accessibilityIdentifier() -> String {
+        "vehicleLockButton"
+    }
+
+    override func accessibilityTitle() -> String? {
+        canvas?.lockAccessibilityTitle()
+    }
+
+    override func accessibilityFrame() -> NSRect {
+        canvas?.lockAccessibilityFrame() ?? .zero
+    }
+
+    override func isAccessibilityEnabled() -> Bool {
+        canvas?.lockAccessibilityEnabled() ?? false
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        canvas?.performLockFromAccessibility() ?? false
+    }
+}
+
+// MARK: - Preset Accessibility Element
+
+private final class PresetAccessibilityElement: NSAccessibilityElement {
+    private weak var canvas: DashboardCanvasView?
+    private let index: Int
+
+    init(canvas: DashboardCanvasView, index: Int) {
+        self.canvas = canvas
+        self.index = index
+        super.init()
+    }
+
+    override func accessibilityParent() -> Any? {
+        canvas
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? {
+        .button
+    }
+
+    override func accessibilityIdentifier() -> String {
+        "presetButton.\(index)"
+    }
+
+    override func accessibilityTitle() -> String? {
+        canvas?.presetAccessibilityTitle(for: index)
+    }
+
+    override func accessibilityFrame() -> NSRect {
+        canvas?.presetAccessibilityFrame(for: index) ?? .zero
+    }
+
+    override func isAccessibilityEnabled() -> Bool {
+        true
+    }
+
+    override func accessibilityPerformShowMenu() -> Bool {
+        guard let canvas = canvas else { return false }
+        canvas.openPresetEditorFromAccessibility(index: index)
+        return true
+    }
+}
+
+// MARK: - Preset Editor Panel
+
+private final class FlippedEditorContentView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+private final class PresetEditorPanel: NSPanel, NSWindowDelegate {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    private let onSave: (PresetButtonConfig) -> Void
+    private let onCancel: () -> Void
+    private var finished = false
+
+    private let nameField = NSTextField()
+    private let climatePopup = NSPopUpButton()
+    private let tempPopup = NSPopUpButton()
+    private let wheelPopup = NSPopUpButton()
+    private var seatPopups: [NSPopUpButton] = []
+
+    private static let seatLabels = ["운전석", "조수석", "2열 왼쪽", "2열 오른쪽", "3열 왼쪽", "3열 오른쪽"]
+
+    init(
+        slotIndex: Int,
+        initial: PresetButtonConfig,
+        onSave: @escaping (PresetButtonConfig) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.onSave = onSave
+        self.onCancel = onCancel
+
+        let width: CGFloat = 356
+        let height: CGFloat = 434
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        self.title = "버튼 \(slotIndex + 1) 설정"
+        self.isFloatingPanel = true
+        self.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        self.hidesOnDeactivate = false
+        self.canHide = false
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        self.isReleasedWhenClosed = false
+        self.delegate = self
+
+        let content = FlippedEditorContentView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        self.contentView = content
+
+        let padX: CGFloat = 18
+        let labelW: CGFloat = 86
+        let controlX = padX + labelW + 8
+        let controlW = width - controlX - padX
+
+        func addLabel(_ text: String, y: CGFloat, bold: Bool = false, secondary: Bool = false) {
+            let lbl = NSTextField(labelWithString: text)
+            lbl.frame = NSRect(x: padX, y: y, width: labelW, height: 20)
+            lbl.font = NSFont.systemFont(ofSize: bold ? 12 : 12.5, weight: bold ? .semibold : .regular)
+            lbl.textColor = secondary ? .secondaryLabelColor : .labelColor
+            content.addSubview(lbl)
+        }
+
+        // Name
+        addLabel("이름", y: 19)
+        nameField.frame = NSRect(x: controlX, y: 16, width: controlW, height: 24)
+        nameField.placeholderString = "예: 겨울 준비"
+        nameField.stringValue = initial.name
+        nameField.font = NSFont.systemFont(ofSize: 12.5)
+        nameField.usesSingleLineMode = true
+        nameField.lineBreakMode = .byTruncatingTail
+        content.addSubview(nameField)
+
+        // Divider 1
+        let div1 = NSBox(frame: NSRect(x: padX, y: 49, width: width - padX * 2, height: 1))
+        div1.boxType = .separator
+        content.addSubview(div1)
+
+        // Climate
+        addLabel("공조", y: 61)
+        climatePopup.frame = NSRect(x: controlX, y: 58, width: controlW, height: 24)
+        climatePopup.addItems(withTitles: ["변경 안 함", "공조 켜기", "공조 끄기"])
+        if let on = initial.climateOn {
+            climatePopup.selectItem(at: on ? 1 : 2)
+        } else {
+            climatePopup.selectItem(at: 0)
+        }
+        content.addSubview(climatePopup)
+
+        // Temperature
+        addLabel("희망 온도", y: 92)
+        tempPopup.frame = NSRect(x: controlX, y: 89, width: controlW, height: 24)
+        var tempItems = ["변경 안 함"]
+        for t in 16...28 { tempItems.append("\(t)°C") }
+        tempPopup.addItems(withTitles: tempItems)
+        if let t = initial.temp, (16...28).contains(t) {
+            tempPopup.selectItem(at: t - 16 + 1)
+        } else {
+            tempPopup.selectItem(at: 0)
+        }
+        content.addSubview(tempPopup)
+
+        // Steering wheel
+        addLabel("핸들 열선", y: 123)
+        wheelPopup.frame = NSRect(x: controlX, y: 120, width: controlW, height: 24)
+        wheelPopup.addItems(withTitles: ["변경 안 함", "켜기", "끄기"])
+        if let w = initial.wheelHeater {
+            wheelPopup.selectItem(at: w ? 1 : 2)
+        } else {
+            wheelPopup.selectItem(at: 0)
+        }
+        content.addSubview(wheelPopup)
+
+        // Divider 2
+        let div2 = NSBox(frame: NSRect(x: padX, y: 153, width: width - padX * 2, height: 1))
+        div2.boxType = .separator
+        content.addSubview(div2)
+
+        // Section: Seats
+        let seatHeader = NSTextField(labelWithString: "좌석 설정")
+        seatHeader.frame = NSRect(x: padX, y: 161, width: width - padX * 2, height: 16)
+        seatHeader.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        seatHeader.textColor = .secondaryLabelColor
+        content.addSubview(seatHeader)
+
+        var rowY: CGFloat = 183
+        for idx in 0..<Self.seatLabels.count {
+            addLabel(Self.seatLabels[idx], y: rowY + 3)
+            let popup = NSPopUpButton(frame: NSRect(x: controlX, y: rowY, width: controlW, height: 24), pullsDown: false)
+            let cases = (idx == 0 || idx == 1) ? PresetSeatMode.frontCases : PresetSeatMode.rearCases
+            popup.addItem(withTitle: "변경 안 함")
+            for mode in cases {
+                popup.addItem(withTitle: mode.koreanLabel)
+            }
+            if let existing = initial.seats[idx], let matchIdx = cases.firstIndex(of: existing) {
+                popup.selectItem(at: matchIdx + 1)
+            } else {
+                popup.selectItem(at: 0)
+            }
+            content.addSubview(popup)
+            seatPopups.append(popup)
+            rowY += 29
+        }
+
+        // Footnote
+        let note = NSTextField(labelWithString: "선택하지 않은 항목은 실행 시 변경되지 않습니다.")
+        note.frame = NSRect(x: padX, y: 365, width: width - padX * 2, height: 16)
+        note.font = NSFont.systemFont(ofSize: 11)
+        note.textColor = .secondaryLabelColor
+        content.addSubview(note)
+
+        // Action buttons
+        let resetBtn = NSButton(title: "초기화", target: self, action: #selector(handleReset))
+        resetBtn.bezelStyle = .rounded
+        resetBtn.frame = NSRect(x: padX, y: 392, width: 68, height: 28)
+        content.addSubview(resetBtn)
+
+        let saveBtn = NSButton(title: "저장", target: self, action: #selector(handlePresetSave))
+        saveBtn.bezelStyle = .rounded
+        saveBtn.keyEquivalent = "\r"
+        saveBtn.frame = NSRect(x: width - padX - 72, y: 392, width: 72, height: 28)
+        content.addSubview(saveBtn)
+
+        let cancelBtn = NSButton(title: "취소", target: self, action: #selector(handleCancel))
+        cancelBtn.bezelStyle = .rounded
+        cancelBtn.keyEquivalent = "\u{1b}"
+        cancelBtn.frame = NSRect(x: saveBtn.frame.minX - 78, y: 392, width: 72, height: 28)
+        content.addSubview(cancelBtn)
+    }
+
+    func focusNameField() {
+        makeFirstResponder(nameField)
+    }
+
+    @objc private func handleReset() {
+        nameField.stringValue = ""
+        climatePopup.selectItem(at: 0)
+        tempPopup.selectItem(at: 0)
+        wheelPopup.selectItem(at: 0)
+        for popup in seatPopups {
+            popup.selectItem(at: 0)
+        }
+    }
+
+    @objc private func handlePresetSave() {
+        guard !finished else { return }
+        finished = true
+
+        let climateOn: Bool?
+        switch climatePopup.indexOfSelectedItem {
+        case 1: climateOn = true
+        case 2: climateOn = false
+        default: climateOn = nil
+        }
+
+        let temp: Int? = tempPopup.indexOfSelectedItem > 0 ? (16 + tempPopup.indexOfSelectedItem - 1) : nil
+
+        let wheelHeater: Bool?
+        switch wheelPopup.indexOfSelectedItem {
+        case 1: wheelHeater = true
+        case 2: wheelHeater = false
+        default: wheelHeater = nil
+        }
+
+        var seats: [Int: PresetSeatMode] = [:]
+        for (idx, popup) in seatPopups.enumerated() {
+            let sel = popup.indexOfSelectedItem
+            if sel > 0 {
+                let cases = (idx == 0 || idx == 1) ? PresetSeatMode.frontCases : PresetSeatMode.rearCases
+                if sel - 1 < cases.count {
+                    seats[idx] = cases[sel - 1]
+                }
+            }
+        }
+
+        let trimmedName = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let config = PresetButtonConfig(
+            name: trimmedName,
+            climateOn: climateOn,
+            temp: temp,
+            wheelHeater: wheelHeater,
+            seats: seats
+        )
+        onSave(config)
+    }
+
+    @objc private func handleCancel() {
+        guard !finished else { return }
+        finished = true
+        onCancel()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if !finished {
+            finished = true
+            onCancel()
+        }
     }
 }

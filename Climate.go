@@ -31,6 +31,24 @@ type inputPayload struct {
 	EnsureClimate bool `json:"ensureClimate"`
 	// Set by the app only for front seat heat/cool, from a fresh climate read.
 	SeatPlan *seatPlan `json:"seatPlan"`
+	// Set by the app only when action is "preset".
+	Preset *presetSpec `json:"preset,omitempty"`
+}
+
+type seatPreset struct {
+	Seat  int       `json:"seat"`
+	Mode  string    `json:"mode"` // "off", "auto", "heat", "cool"
+	Level int       `json:"level"`
+	Plan  *seatPlan `json:"plan,omitempty"`
+}
+
+type presetSpec struct {
+	ClimateOn     *bool        `json:"climateOn,omitempty"`
+	Temp          *int         `json:"temp,omitempty"`
+	DriverTemp    *float64     `json:"driverTemp,omitempty"`
+	PassengerTemp *float64     `json:"passengerTemp,omitempty"`
+	Wheel         *bool        `json:"wheel,omitempty"`
+	Seats         []seatPreset `json:"seats,omitempty"`
 }
 
 // seatPlan lists the modes to stop on the requested front seat.
@@ -107,7 +125,7 @@ func seatPositionByIndex(idx int) (vehicle.SeatPosition, bool) {
 
 func parseAction(raw string) (parsedAction, bool) {
 	switch raw {
-	case "winter", "on", "off":
+	case "winter", "preset", "on", "off", "lock", "unlock":
 		return parsedAction{kind: raw}, true
 	case "wheel:0":
 		return parsedAction{kind: "wheel", enabled: false}, true
@@ -247,6 +265,204 @@ func runWinter(ctx context.Context, v *vehicle.Vehicle) (bool, string) {
 	return true, "겨울철 공조 설정을 완료했습니다."
 }
 
+func validatePreset(spec *presetSpec) bool {
+	if spec == nil {
+		return false
+	}
+	if spec.ClimateOn == nil && spec.Temp == nil && spec.DriverTemp == nil && spec.PassengerTemp == nil && spec.Wheel == nil && len(spec.Seats) == 0 {
+		return false
+	}
+	if spec.Temp != nil && (*spec.Temp < 16 || *spec.Temp > 28) {
+		return false
+	}
+	if (spec.DriverTemp != nil) != (spec.PassengerTemp != nil) {
+		return false
+	}
+	if spec.DriverTemp != nil && (*spec.DriverTemp < 16 || *spec.DriverTemp > 28) {
+		return false
+	}
+	if spec.PassengerTemp != nil && (*spec.PassengerTemp < 16 || *spec.PassengerTemp > 28) {
+		return false
+	}
+	seenSeat := make(map[int]bool, len(spec.Seats))
+	for _, s := range spec.Seats {
+		if seenSeat[s.Seat] {
+			return false
+		}
+		seenSeat[s.Seat] = true
+		if _, ok := seatPositionByIndex(s.Seat); !ok {
+			return false
+		}
+		switch s.Mode {
+		case "off":
+		case "auto":
+			if s.Seat != 0 && s.Seat != 1 {
+				return false
+			}
+		case "heat":
+			if s.Level < 1 || s.Level > 3 {
+				return false
+			}
+		case "cool":
+			if (s.Seat != 0 && s.Seat != 1) || s.Level < 1 || s.Level > 3 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func seatKoreanName(idx int) string {
+	switch idx {
+	case 0:
+		return "운전석"
+	case 1:
+		return "조수석"
+	case 2:
+		return "2열 왼쪽"
+	case 3:
+		return "2열 오른쪽"
+	case 4:
+		return "3열 왼쪽"
+	case 5:
+		return "3열 오른쪽"
+	default:
+		return "시트"
+	}
+}
+
+func runPreset(ctx context.Context, v *vehicle.Vehicle, spec presetSpec, ensureClimate bool) outputPayload {
+	changed := false
+	var failed []string
+
+	if spec.ClimateOn != nil && *spec.ClimateOn {
+		if err := v.ClimateOn(ctx); err != nil {
+			return outputPayload{OK: false, Message: classifyError(err)}
+		}
+		changed = true
+	} else if spec.ClimateOn == nil && ensureClimate {
+		if err := v.ClimateOn(ctx); err != nil {
+			return outputPayload{OK: false, Message: "공조를 켜지 못해 프리셋을 실행하지 않았습니다. " + classifyError(err)}
+		}
+		changed = true
+	}
+
+	if spec.DriverTemp != nil && spec.PassengerTemp != nil {
+		if err := v.ChangeClimateTemp(ctx, float32(*spec.DriverTemp), float32(*spec.PassengerTemp)); err != nil {
+			failed = append(failed, "온도 설정")
+		} else {
+			changed = true
+		}
+	} else if spec.Temp != nil {
+		t := float32(*spec.Temp)
+		if err := v.ChangeClimateTemp(ctx, t, t); err != nil {
+			failed = append(failed, "온도 설정")
+		} else {
+			changed = true
+		}
+	}
+
+	rearHeats := make(map[vehicle.SeatPosition]vehicle.Level)
+	for _, s := range spec.Seats {
+		pos, ok := seatPositionByIndex(s.Seat)
+		if !ok {
+			continue
+		}
+		isFront := s.Seat == 0 || s.Seat == 1
+		if !isFront && (s.Mode == "heat" || s.Mode == "off") {
+			lvl := vehicle.Level(0)
+			if s.Mode == "heat" {
+				lvl = vehicle.Level(s.Level)
+			}
+			rearHeats[pos] = lvl
+			continue
+		}
+
+		var out outputPayload
+		switch s.Mode {
+		case "auto":
+			okRun, msg := runAction(ctx, v, parsedAction{kind: "auto", seatPos: pos, enabled: true})
+			out = outputPayload{OK: okRun, Message: msg}
+		case "heat":
+			act := parsedAction{kind: "heat", seatPos: pos, level: s.Level}
+			if isFront && s.Plan != nil {
+				out = runFrontSeat(ctx, v, act, *s.Plan)
+			} else {
+				okRun, msg := runAction(ctx, v, act)
+				out = outputPayload{OK: okRun, Message: msg}
+			}
+		case "cool":
+			act := parsedAction{kind: "cool", seatPos: pos, level: s.Level}
+			if isFront && s.Plan != nil {
+				out = runFrontSeat(ctx, v, act, *s.Plan)
+			} else {
+				okRun, msg := runAction(ctx, v, act)
+				out = outputPayload{OK: okRun, Message: msg}
+			}
+		case "off":
+			act := parsedAction{kind: "heat", seatPos: pos, level: 0}
+			if isFront && s.Plan != nil {
+				if s.Plan.AutoOff || s.Plan.HeatOff || s.Plan.CoolOff {
+					out = runFrontSeat(ctx, v, act, *s.Plan)
+				} else {
+					out = outputPayload{OK: true}
+				}
+			} else {
+				okRun, msg := runAction(ctx, v, act)
+				out = outputPayload{OK: okRun, Message: msg}
+			}
+		}
+
+		if out.OK {
+			changed = true
+		}
+		if !out.OK || out.Partial {
+			failed = append(failed, seatKoreanName(s.Seat))
+		}
+	}
+
+	if len(rearHeats) > 0 {
+		if err := v.SetSeatHeater(ctx, rearHeats); err != nil {
+			failed = append(failed, "뒷좌석 열선")
+		} else {
+			changed = true
+		}
+	}
+
+	if spec.Wheel != nil {
+		if err := v.SetSteeringWheelHeater(ctx, *spec.Wheel); err != nil {
+			failed = append(failed, "핸들 열선")
+		} else {
+			changed = true
+		}
+	}
+
+	if spec.ClimateOn != nil && !*spec.ClimateOn {
+		if err := v.ClimateOff(ctx); err != nil {
+			failed = append(failed, "공조 끄기")
+		} else {
+			changed = true
+		}
+	}
+
+	if len(failed) == 0 {
+		return outputPayload{OK: true, Message: "프리셋 설정을 완료했습니다."}
+	}
+	if changed {
+		return outputPayload{
+			OK:      true,
+			Partial: true,
+			Message: fmt.Sprintf("일부 설정에 실패했습니다: %s", strings.Join(failed, ", ")),
+		}
+	}
+	return outputPayload{
+		OK:      false,
+		Message: fmt.Sprintf("설정에 실패했습니다: %s", strings.Join(failed, ", ")),
+	}
+}
+
 func runAction(ctx context.Context, v *vehicle.Vehicle, act parsedAction) (bool, string) {
 	switch act.kind {
 	case "winter":
@@ -261,6 +477,16 @@ func runAction(ctx context.Context, v *vehicle.Vehicle, act parsedAction) (bool,
 			return false, classifyError(err)
 		}
 		return true, "공조를 껐습니다."
+	case "lock":
+		if err := v.Lock(ctx); err != nil {
+			return false, classifyError(err)
+		}
+		return true, "차량을 잠갔습니다."
+	case "unlock":
+		if err := v.Unlock(ctx); err != nil {
+			return false, classifyError(err)
+		}
+		return true, "차량 잠금을 해제했습니다."
 	case "temp":
 		t := float32(act.temp)
 		if err := v.ChangeClimateTemp(ctx, t, t); err != nil {
@@ -447,6 +673,10 @@ func main() {
 		writeResult(false, "허용되지 않은 명령입니다.")
 		return
 	}
+	if act.kind == "preset" && !validatePreset(in.Preset) {
+		writeResult(false, "프리셋 설정이 올바르지 않습니다.")
+		return
+	}
 
 	if in.Token == "" {
 		writeResult(false, "인증 토큰이 없습니다.")
@@ -486,11 +716,20 @@ func main() {
 	}
 	defer v.Disconnect()
 
-	if err := v.StartSession(ctx, []protocol.Domain{protocol.DomainInfotainment}); err != nil {
+	// Lock and unlock are handled by the vehicle security controller, not infotainment.
+	domain := protocol.DomainInfotainment
+	if act.kind == "lock" || act.kind == "unlock" {
+		domain = protocol.DomainVCSEC
+	}
+	if err := v.StartSession(ctx, []protocol.Domain{domain}); err != nil {
 		writeResult(false, classifyError(err))
 		return
 	}
 
+	if act.kind == "preset" {
+		writeOutput(runPreset(ctx, v, *in.Preset, in.EnsureClimate))
+		return
+	}
 	execute := run
 	if in.EnsureClimate && requiresClimate(act) {
 		execute = runWithClimate
