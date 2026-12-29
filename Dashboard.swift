@@ -1010,6 +1010,7 @@ private final class DashboardCanvasView: NSView {
     private static let alertStripTopY: CGFloat = 10
     private static let alertStripHeight: CGFloat = 18
     private static let headerTopYValue: CGFloat = 36
+    private static let headerBaseHeight: CGFloat = 42
     private static let alertFontSize: CGFloat = 16
     private static let alertHeaderLineHeight: CGFloat = 22
     private static let alertItemSpacing: CGFloat = 10
@@ -1224,13 +1225,21 @@ private final class DashboardCanvasView: NSView {
     }
 
     private func lockButtonRect() -> NSRect {
-        // Width hugs icon + title (same 22pt height as the climate power button) so hit bounds equal the drawn button.
+        // Centered in the panel and vertically centered in the header; the width grows only when a status label needs it.
         let textW = (lockButtonTitle as NSString).size(withAttributes: [.font: Self.lockButtonFont]).width
-        return NSRect(x: 22, y: headerTopY() + 20, width: ceil(Self.lockIconWidth + 4 + textW) + 20, height: 22)
+        let width = max(Self.lockButtonMinWidth, ceil(Self.lockIconWidth + 4 + textW) + 20)
+        return NSRect(
+            x: (Self.logicalWidth - width) / 2.0,
+            y: headerTopY() + (Self.headerBaseHeight - Self.lockButtonHeight) / 2.0,
+            width: width,
+            height: Self.lockButtonHeight
+        )
     }
 
     private static let lockButtonFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
     private static let lockIconWidth: CGFloat = 10
+    private static let lockButtonHeight: CGFloat = 24
+    private static let lockButtonMinWidth: CGFloat = 84
 
     private func performLockAction(_ action: String) {
         guard isLockButtonEnabled, action == nextLockAction else { return }
@@ -1253,19 +1262,35 @@ private final class DashboardCanvasView: NSView {
         let enabled = isLockButtonEnabled
         let isHovered = hoveredTarget == .lockButton && enabled
         let isPressed = pressedTarget == .lockButton && enabled
+        let isIndeterminate = pendingLockAction != nil || snapshot.stale || snapshot.locked == nil
 
+        let fill: NSColor
+        let border: NSColor
         let textColor: NSColor
-        if pendingLockAction != nil || snapshot.stale || snapshot.locked == nil {
+        if isIndeterminate {
+            fill = isDarkMode ? NSColor(calibratedWhite: 1.0, alpha: 0.07) : NSColor(calibratedWhite: 0.0, alpha: 0.05)
+            border = borderColor
             textColor = tertiaryText
+        } else if snapshot.locked == true {
+            fill = lockLockedFill
+            border = lockLockedBorder
+            textColor = lockLockedText
         } else {
-            textColor = snapshot.locked == true ? emerald : warningRed
+            fill = lockUnlockedFill
+            border = lockUnlockedBorder
+            textColor = lockUnlockedText
         }
 
         let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-        let fillAlpha: CGFloat = isPressed ? (isDarkMode ? 0.18 : 0.12) : (isHovered ? (isDarkMode ? 0.13 : 0.08) : (isDarkMode ? 0.07 : 0.045))
-        (isDarkMode ? NSColor.white : NSColor.black).withAlphaComponent(fillAlpha).setFill()
+        fill.setFill()
         path.fill()
-        borderColor.withAlphaComponent(isHovered ? 0.55 : 0.30).setStroke()
+        let hoverAlpha: CGFloat = isPressed ? (isDarkMode ? 0.14 : 0.10) : (isHovered ? (isDarkMode ? 0.08 : 0.05) : 0)
+        if hoverAlpha > 0 {
+            (isDarkMode ? NSColor.white : NSColor.black).withAlphaComponent(hoverAlpha).setFill()
+            path.fill()
+        }
+        let borderAlpha = isHovered ? 0.85 : (isIndeterminate ? 0.30 : 0.70)
+        border.withAlphaComponent(borderAlpha).setStroke()
         path.lineWidth = 0.8
         path.stroke()
 
@@ -1713,7 +1738,7 @@ private final class DashboardCanvasView: NSView {
     }
 
     private func headerHeight() -> CGFloat {
-        return 42 + (hasStatusBanner ? 22 : 0)
+        return Self.headerBaseHeight + (hasStatusBanner ? 22 : 0)
     }
 
     private func heroTopY() -> CGFloat {
@@ -2537,6 +2562,36 @@ private final class DashboardCanvasView: NSView {
             ? NSColor(calibratedRed: 0.24, green: 0.88, blue: 0.66, alpha: 1.0)
             : NSColor(calibratedRed: 0.15, green: 0.78, blue: 0.57, alpha: 1.0)
     }
+    private var lockLockedFill: NSColor {
+        isDarkMode
+            ? NSColor(calibratedRed: 0.12, green: 0.28, blue: 0.24, alpha: 1.0)
+            : NSColor(calibratedRed: 0.88, green: 0.97, blue: 0.93, alpha: 1.0)
+    }
+    private var lockLockedBorder: NSColor {
+        isDarkMode
+            ? NSColor(calibratedRed: 0.42, green: 0.88, blue: 0.74, alpha: 1.0)
+            : NSColor(calibratedRed: 0.36, green: 0.78, blue: 0.66, alpha: 1.0)
+    }
+    private var lockLockedText: NSColor {
+        isDarkMode
+            ? NSColor(calibratedRed: 0.62, green: 0.96, blue: 0.85, alpha: 1.0)
+            : NSColor(calibratedRed: 0.05, green: 0.44, blue: 0.37, alpha: 1.0)
+    }
+    private var lockUnlockedFill: NSColor {
+        isDarkMode
+            ? NSColor(calibratedRed: 0.34, green: 0.20, blue: 0.13, alpha: 1.0)
+            : NSColor(calibratedRed: 1.0, green: 0.93, blue: 0.84, alpha: 1.0)
+    }
+    private var lockUnlockedBorder: NSColor {
+        isDarkMode
+            ? NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.40, alpha: 1.0)
+            : NSColor(calibratedRed: 0.95, green: 0.62, blue: 0.24, alpha: 1.0)
+    }
+    private var lockUnlockedText: NSColor {
+        isDarkMode
+            ? NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.62, alpha: 1.0)
+            : NSColor(calibratedRed: 0.62, green: 0.27, blue: 0.04, alpha: 1.0)
+    }
     private var emerald: NSColor {
         isDarkMode
             ? NSColor(calibratedRed: 0.22, green: 0.86, blue: 0.62, alpha: 1.0)
@@ -2690,12 +2745,15 @@ private final class DashboardCanvasView: NSView {
     // MARK: - Section 1: Header
 
     private func drawHeader(x: CGFloat, y: CGFloat, width: CGFloat) -> CGFloat {
-        // Left: Bold Model Y L + lock button underneath (no padlock icon/badge)
+        // Left: bold Model Y L, vertically centered in the header.
         let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 17, weight: .bold),
+            .font: NSFont.systemFont(ofSize: 21.6, weight: .bold),
             .foregroundColor: charcoal
         ]
-        ("Model Y L" as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: titleAttrs)
+        let title = "Model Y L" as NSString
+        let titleSize = title.size(withAttributes: titleAttrs)
+        let headerCenterY = headerTopY() + Self.headerBaseHeight / 2.0
+        title.draw(at: NSPoint(x: x, y: headerCenterY - titleSize.height / 2.0 - 0.5), withAttributes: titleAttrs)
 
         drawLockButton()
 
@@ -2720,15 +2778,7 @@ private final class DashboardCanvasView: NSView {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
             .foregroundColor: timeColor
         ]
-        drawRightAlignedWithSymbol(
-            symbolName: "clock",
-            text: timeText,
-            rightX: x + width,
-            y: y + 3,
-            symbolSize: 10.5,
-            symbolColor: timeColor.withAlphaComponent(0.85),
-            textAttributes: timeAttrs
-        )
+        let timeHeight = (timeText as NSString).size(withAttributes: timeAttrs).height
 
         // Right second line: sync symbol + 이번 달 count / 3,900회
         let numFormatter = NumberFormatter()
@@ -2744,11 +2794,28 @@ private final class DashboardCanvasView: NSView {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
             .foregroundColor: tertiaryText
         ]
+        let usageHeight = (usageText as NSString).size(withAttributes: usageAttrs).height
+
+        let rightGap = max(0.0, (20.0 - timeHeight) / 2.0)
+        let rightCombinedHeight = timeHeight + rightGap + usageHeight
+        let timeY = headerCenterY - rightCombinedHeight / 2.0
+        let usageY = timeY + timeHeight + rightGap
+
+        drawRightAlignedWithSymbol(
+            symbolName: "clock",
+            text: timeText,
+            rightX: x + width,
+            y: timeY,
+            symbolSize: 10.5,
+            symbolColor: timeColor.withAlphaComponent(0.85),
+            textAttributes: timeAttrs
+        )
+
         drawRightAlignedWithSymbol(
             symbolName: "arrow.triangle.2.circlepath",
             text: usageText,
             rightX: x + width,
-            y: y + 23,
+            y: usageY,
             symbolSize: 10,
             symbolColor: tertiaryText.withAlphaComponent(0.85),
             textAttributes: usageAttrs
