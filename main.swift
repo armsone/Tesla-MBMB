@@ -3364,6 +3364,21 @@ private final class TeslaMonitorController {
     }
 }
 
+// MARK: - Shared Battery Level Color
+
+func batteryLevelColor(_ level: Int) -> NSColor {
+    switch level {
+    case ..<20:
+        return NSColor.systemRed
+    case ..<40:
+        return NSColor.systemOrange
+    case ..<81:
+        return NSColor.systemGreen
+    default:
+        return NSColor.systemBlue
+    }
+}
+
 // MARK: - Custom 20pt Menu Bar Icon
 
 private enum StatusIconRenderer {
@@ -3423,16 +3438,7 @@ private enum StatusIconRenderer {
                     arcPath.lineWidth = lineWidth
                     arcPath.lineCapStyle = .round
 
-                    let baseColor: NSColor
-                    if hasUnreadImpact {
-                        baseColor = NSColor.systemRed
-                    } else if level < 20 {
-                        baseColor = NSColor.systemRed
-                    } else if level < 40 {
-                        baseColor = NSColor.systemOrange
-                    } else {
-                        baseColor = NSColor.systemGreen
-                    }
+                    let baseColor = hasUnreadImpact ? NSColor.systemRed : batteryLevelColor(level)
                     (isStale && !hasUnreadImpact ? baseColor.withAlphaComponent(0.65) : baseColor).setStroke()
                     arcPath.stroke()
                 }

@@ -4513,9 +4513,10 @@ private final class DashboardCanvasView: NSView {
 
         // Top row: Large thin % + status left, km right
         let levelStr = snapshot.batteryLevel.map { "\($0)%" } ?? "—%"
+        let levelColor = snapshot.batteryLevel.map { batteryLevelColor($0) } ?? charcoal
         let bigAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 38, weight: .thin),
-            .foregroundColor: charcoal
+            .foregroundColor: levelColor
         ]
         (levelStr as NSString).draw(at: NSPoint(x: x, y: curY - 5), withAttributes: bigAttrs)
         let bigW = (levelStr as NSString).size(withAttributes: bigAttrs).width
@@ -4553,7 +4554,7 @@ private final class DashboardCanvasView: NSView {
             let fillW = max(barH, width * CGFloat(clamped) / 100.0)
             if clamped > 0 {
                 let fillRect = NSRect(x: x, y: curY, width: min(width, fillW), height: barH)
-                mint.setFill()
+                batteryLevelColor(clamped).setFill()
                 NSBezierPath(roundedRect: fillRect, xRadius: barH / 2, yRadius: barH / 2).fill()
             }
         }
